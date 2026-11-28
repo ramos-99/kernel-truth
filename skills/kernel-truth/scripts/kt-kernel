@@ -1,0 +1,905 @@
+#!/bin/sh
+# kt-kernel: fetch a bootable x86_64 Linux kernel, its config and modules
+# from public package archives. No root, nothing installed.
+set -u
+
+PROG=kt-kernel
+E_ERR=1 E_USAGE=2 E_NOTFOUND=3 E_NET=4 E_NEED=5
+
+usage() {
+	cat <<'EOF'
+usage: kt-kernel get SPEC [-o DIR] [--need ITEM,...] [--no-modules] [--refresh] [--plan]
+       kt-kernel list SOURCE [FILTER]
+       kt-kernel info DIR
+
+get    fetch SPEC into DIR (default: cache/dirs/<spec>); last stdout line is DIR.
+       DIR gets vmlinuz, config, System.map (if shipped), modules/ (.ko
+       decompressed, modules.dep consistent) and info (key=value).
+       --need  fail with exit 5 unless each item is set: CONFIG_X (y, m or a
+               value in the config), kfunc:NAME (a bpf_kfunc-tagged function
+               in the image's BTF), btf:NAME (any BTF function). The BTF
+               items need bpftool; DIR/btf.funcs and btf.kfuncs list them.
+       --refresh  re-resolve SPEC (a resolved SPEC is otherwise reused offline).
+       --plan  print the URLs and sizes get would download, download nothing.
+       --no-modules  leave out modules/ (saves ~0.4-0.6 GB per dir; packages are
+               still fetched when the config lives in the modules package).
+list   versions a source offers, oldest first (long lists: tail + file path).
+       FILTER is X.Y for mainline/arch/arch-lts/debian/fedora, X.Y.Z for
+       fedora releases, a series (noble, jammy...) for ubuntu.
+info   print DIR/info.
+
+SPEC   host                    the running kernel (/proc/config.gz or /boot config)
+       mainline:X.Y[.Z][-rcN]  kernel.ubuntu.com/mainline (generic flavour)
+       arch:X.Y[.Z[-N]]        archive.archlinux.org linux (newest match)
+       arch-lts:X.Y[.Z[-N]]    same, linux-lts
+       debian:VERSION|SUITE    source version (6.1.192-1) via snapshot.debian.org,
+                               or a suite/codename (bookworm, stable, sid)
+       ubuntu:SERIES[:VERSION] newest generic kernel of SERIES, or VERSION
+                               (6.8.0-31.31 or ABI 6.8.0-31), via Launchpad
+       fedora:X.Y.Z[-REL]      kojipkgs.fedoraproject.org (newest REL if omitted)
+       PATH[,PATH...]          a vmlinuz/bzImage, or package files
+                               (.deb, .pkg.tar.zst/xz, .rpm)
+
+Only x86_64 kernels are fetched, whatever the host arch; 'host' needs an
+x86_64 host.
+
+env    KT_CACHE (default ${XDG_CACHE_HOME:-~/.cache}/kernel-truth; this script
+       uses its kernel/ subdir), KT_OFFLINE=1 (fail instead of using the
+       network), KT_NO_DEPMOD=1 (build modules.dep without depmod).
+needs  curl, tar, ar or bsdtar, xz, zstd, gzip, awk, sed, grep, od, dd;
+       bsdtar for .rpm; sha256sum/sha1sum (or shasum, openssl) for checksums.
+       Optional: depmod (else modules.dep is built with awk), bpftool (adds
+       btf_funcs/btf_kfunc_tags counts from the image's BTF).
+exit   0 ok, 1 error, 2 usage, 3 SPEC or version not found, 4 download or
+       verification failed, 5 a --need option is not set (or no config).
+EOF
+}
+
+die() { c=$1; shift; printf '%s: %s\n' "$PROG" "$*" >&2; exit "$c"; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+CACHE=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}/kernel
+UA='kt-kernel/1'
+REFRESH=
+TMPS=
+cleanup() { for t in $TMPS; do rm -rf "$t"; done; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# ---------- network and cache ----------
+
+# net URL OUT: download URL to OUT. Returns 0, 3 (HTTP 404/410) or 4.
+net() {
+	[ -n "${KT_OFFLINE:-}" ] && die $E_NET "network needed for $1 but KT_OFFLINE is set"
+	code=$(curl -sSL --retry 5 --connect-timeout 30 -A "$UA" -w '%{http_code}' -o "$2" "$1" 2>"$2.err")
+	rc=$?
+	if [ $rc -eq 0 ] && [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then
+		rm -f "$2.err"; return 0
+	fi
+	rm -f "$2"
+	case $code in 404|410) rm -f "$2.err"; return 3 ;; esac
+	printf '%s: %s: HTTP %s %s\n' "$PROG" "$1" "$code" "$(head -n 1 "$2.err" 2>/dev/null)" >&2
+	rm -f "$2.err"
+	return 4
+}
+
+# head_size URL: print Content-Length of URL (after redirects).
+head_size() {
+	[ -n "${KT_OFFLINE:-}" ] && die $E_NET "network needed for $1 but KT_OFFLINE is set"
+	curl -sSIL --retry 5 --connect-timeout 30 -A "$UA" "$1" 2>/dev/null |
+		tr -d '\r' | awk 'tolower($1)=="content-length:"{n=$2} END{if (n!="") print n}'
+}
+
+keyof() { printf '%s' "$1" | sed 's|^[a-z]*://||; s|[^A-Za-z0-9._-]|_|g'; }
+
+# meta URL: fetch a small index once per day into the cache, print its path.
+# Returns 3 if the URL does not exist.
+meta() {
+	mf=$CACHE/meta/$(keyof "$1")
+	if [ -s "$mf" ] && [ -z "$REFRESH" ] && [ -n "$(find "$mf" -mtime -1 2>/dev/null)" ]; then
+		printf '%s\n' "$mf"; return 0
+	fi
+	mkdir -p "$CACHE/meta" || die $E_ERR "cannot create $CACHE/meta"
+	net "$1" "$mf.tmp.$$"; r=$?
+	[ $r -eq 0 ] || return $r
+	mv -f "$mf.tmp.$$" "$mf"
+	printf '%s\n' "$mf"
+}
+
+hashcmd() {
+	case $1 in
+	sha256) for c in sha256sum 'shasum -a 256' 'openssl dgst -sha256 -r'; do
+		have "${c%% *}" && { printf '%s\n' "$c"; return 0; }; done ;;
+	sha1) for c in sha1sum 'shasum -a 1' 'openssl dgst -sha1 -r'; do
+		have "${c%% *}" && { printf '%s\n' "$c"; return 0; }; done ;;
+	esac
+	return 1
+}
+
+# fetch_pkg SRC URL NAME SIZE ALGO SUM: download into the cache once, verify.
+fetch_pkg() {
+	d=$CACHE/dl/$1; f=$d/$3
+	if [ -f "$f" ]; then printf '%s\n' "$f"; return 0; fi
+	mkdir -p "$d" || die $E_ERR "cannot create $d"
+	p=$f.part.$$
+	TMPS="$TMPS $p"
+	net "$2" "$p" || die $E_NET "download failed: $2"
+	got=$(wc -c <"$p" | tr -d ' ')
+	if [ "$4" != - ] && [ "$got" != "$4" ]; then
+		rm -f "$p"; die $E_NET "size mismatch for $3: got $got, expected $4"
+	fi
+	if [ "$5" != - ]; then
+		if hc=$(hashcmd "$5"); then
+			s=$($hc <"$p" | awk '{print $1}')
+			if [ "$s" != "$6" ]; then
+				rm -f "$p"; die $E_NET "$5 mismatch for $3"
+			fi
+		else
+			warn "no $5 tool, checksum of $3 not verified"
+		fi
+	fi
+	mv -f "$p" "$f"
+	printf '%s\n' "$f"
+}
+
+# ---------- helpers ----------
+
+# vsort: sort version strings (stdin) ascending; ~ and -rc sort before release.
+vsort() {
+	awk '{
+		s = $0; gsub(/-rc/, "~rc", s); k = ""
+		while (length(s) > 0) {
+			c = substr(s, 1, 1)
+			if (c ~ /[0-9]/) {
+				match(s, /^[0-9]+/); d = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+				sub(/^0+/, "", d)
+				k = k "#" substr("0000000000000000", 1, 16 - length(d)) d
+			} else {
+				k = k (c == "~" ? " " : c); s = substr(s, 2)
+			}
+		}
+		print k "!\t" $0
+	}' | LC_ALL=C sort -u | cut -f 2-
+}
+
+# href_list FILE: hrefs in an HTML index
+href_list() { grep -o 'href="[^"]*"' "$1" | sed 's/^href="//; s/"$//'; }
+
+# json_field NAME: print values of "NAME": "value" (one per line)
+json_field() { grep -o "\"$1\": *\"[^\"]*\"" | sed 's/^"[^"]*": *"//; s/"$//'; }
+
+plan_line() { printf 'pkg %s %s %s %s %s\n' "$1" "$2" "${3:--}" "${4:--}" "${5:--}"; }
+
+# ---------- resolvers: print a plan (pkg URL NAME SIZE ALGO SUM) ----------
+
+MAINLINE=https://kernel.ubuntu.com/mainline
+resolve_mainline() {
+	v=$1
+	case $v in [0-9]*.[0-9]*) ;; *) die $E_USAGE "mainline: want X.Y[.Z][-rcN], got '$v'" ;; esac
+	case $v in *.*.0) v=${v%.0} ;; esac
+	base=$MAINLINE/v$v
+	if idx=$(meta "$base/amd64/") && href_list "$idx" | grep -q '^linux-image.*_amd64\.deb$'; then
+		dir=$base/amd64
+	else
+		idx=$(meta "$base/"); r=$?
+		[ $r -eq 3 ] && die $E_NOTFOUND "mainline: no v$v at $MAINLINE/ (try: kt-kernel list mainline ${v%.*})"
+		[ $r -eq 0 ] || die $E_NET "mainline: cannot read $base/"
+		dir=$base
+	fi
+	debs=$(href_list "$idx" | sed 's|.*/||' | grep -E '^linux-(image|image-unsigned|modules|modules-extra)-[^_]*-generic_[^_]*_amd64\.deb$' | sort -u)
+	printf '%s\n' "$debs" | grep -q '^linux-image' || die $E_NOTFOUND "mainline: v$v has no amd64 generic image (build failed?)"
+	sums=
+	if ck=$(meta "$dir/CHECKSUMS"); then
+		sums=$(awk '/^# *Checksums-Sha256/{s=1; next} /^#/{if (/Checksums-/) s=0; next} s && NF==2' "$ck")
+	fi
+	for n in $debs; do
+		h=$(printf '%s\n' "$sums" | awk -v n="$n" '$2==n{print $1; exit}')
+		sz=$(head_size "$dir/$n")
+		if [ -n "$h" ]; then plan_line "$dir/$n" "$n" "$sz" sha256 "$h"
+		else plan_line "$dir/$n" "$n" "$sz"; fi
+	done
+}
+
+ARCH_ARCHIVE=https://archive.archlinux.org/packages/l
+resolve_arch() { # pkgname version
+	pkg=$1 v=$2
+	idx=$(meta "$ARCH_ARCHIVE/$pkg/") || die $E_NET "arch: cannot read $ARCH_ARCHIVE/$pkg/"
+	re=$(printf '%s' "$v" | sed 's/\./\\./g')
+	case $v in
+	*-*) re="^$pkg-${re%%-*}(\\.arch[0-9]+)?-${v##*-}-x86_64" ;;
+	*.*.*) re="^$pkg-$re(\\.arch[0-9]+)?-[0-9.]+-x86_64" ;;
+	*) re="^$pkg-$re\\.[0-9]+(\\.arch[0-9]+)?-[0-9.]+-x86_64" ;;
+	esac
+	n=$(href_list "$idx" | grep -E "$re\\.pkg\\.tar\\.(zst|xz)\$" | vsort | tail -n 1)
+	ls=arch; [ "$pkg" = linux-lts ] && ls=arch-lts
+	[ -n "$n" ] || die $E_NOTFOUND "arch: no $pkg $v (try: kt-kernel list $ls ${v%.*})"
+	plan_line "$ARCH_ARCHIVE/$pkg/$n" "$n" "$(head_size "$ARCH_ARCHIVE/$pkg/$n")"
+}
+
+SNAP=https://snapshot.debian.org
+resolve_debian() {
+	v=$1
+	case $v in
+	[0-9]*) ;;
+	*)	# suite or codename: newest linux-image-amd64 in SUITE and SUITE-security
+		m=$(meta "https://api.ftp-master.debian.org/madison?package=linux-image-amd64&s=$v&f=json") ||
+			die $E_NET "debian: madison query failed"
+		cands=$(grep -o '"[0-9][^"]*":{"component"' "$m" | sed 's/^"//; s/".*//')
+		code=$(grep -o '"[a-z-]*":{"[0-9]' "$m" | head -n 1 | sed 's/^"//; s/".*//')
+		[ -n "$cands" ] || die $E_NOTFOUND "debian: no suite '$v' in the current archive (for old releases give a version: kt-kernel list debian X.Y)"
+		for s in "$v" "$code"; do
+			[ -n "$s" ] || continue
+			if sp=$(meta "https://security.debian.org/debian-security/dists/$s-security/main/binary-amd64/Packages.xz" 2>/dev/null); then
+				cands="$cands
+$(xz -dc "$sp" 2>/dev/null | awk '/^Package: /{p=$2} p=="linux-image-amd64" && /^Version: /{print $2}')"
+				break
+			fi
+		done
+		v=$(printf '%s\n' "$cands" | grep . | vsort | tail -n 1)
+		;;
+	esac
+	bp=$(meta "$SNAP/mr/package/linux/$v/binpackages"); r=$?
+	[ $r -eq 3 ] && die $E_NOTFOUND "debian: no linux source version $v (try: kt-kernel list debian X.Y)"
+	[ $r -eq 0 ] || die $E_NET "debian: snapshot query failed"
+	names=$(grep -o '"name":"linux-[a-z-]*-[0-9][^"]*"' "$bp" | sed 's/^"name":"//; s/"$//')
+	# since 7.3 (deb14): linux-binary-unsigned (vmlinuz), linux-base (config,
+	# System.map), linux-modules; before: one linux-image package
+	b=$(printf '%s\n' "$names" | grep -E '^linux-binary-unsigned-[0-9][^ ]*[0-9]-amd64$' | head -n 1)
+	if [ -n "$b" ]; then
+		rel=${b#linux-binary-unsigned-}
+		for n in "$b" "linux-base-$rel" "linux-modules-$rel"; do
+			printf '%s\n' "$names" | grep -qxF "$n" && debian_file "$n" "$v"
+		done
+		return 0
+	fi
+	n=$(printf '%s\n' "$names" | grep -E '^linux-image-[0-9][^ ]*[0-9]-amd64-unsigned$' | head -n 1)
+	[ -n "$n" ] || n=$(printf '%s\n' "$names" | grep -E '^linux-image-[0-9][^ ]*[0-9]-amd64$' | head -n 1)
+	[ -n "$n" ] || die $E_NOTFOUND "debian: linux $v has no amd64 image package"
+	debian_file "$n" "$v"
+}
+
+# debian_file BINARY VERSION: plan line for one amd64 .deb from snapshot
+debian_file() {
+	bf=$(meta "$SNAP/mr/binary/$1/$2/binfiles?fileinfo=1") || die $E_NET "debian: snapshot binfiles query failed"
+	h=$(sed -n 's/.*"architecture":"amd64","hash":"\([0-9a-f]*\)".*/\1/p' "$bf")
+	[ -n "$h" ] || die $E_NOTFOUND "debian: no amd64 file for $1 $2"
+	info=$(sed "s/.*\"$h\":\\[{//" "$bf")
+	fn=$(printf '%s' "$info" | sed -n 's/^[^}]*"name":"\([^"]*\)".*/\1/p')
+	sz=$(printf '%s' "$info" | sed -n 's/^[^}]*"size":\([0-9]*\).*/\1/p')
+	plan_line "$SNAP/file/$h" "${fn:-$1.deb}" "$sz" sha1 "$h"
+}
+
+
+LP=https://api.launchpad.net/devel
+# lp_entries: Launchpad publishing JSON -> "VERSION SELF_LINK POCKET" lines
+lp_entries() {
+	awk '{gsub(/\{"self_link"/, "\n&"); print}' | grep '^{"self_link"' |
+		sed -n 's/^{"self_link": "\([^"]*\)".*"pocket": "\([^"]*\)".*"binary_package_version": "\([^"]*\)".*/\3 \1 \2/p'
+}
+# lp_pkg SERIES BINARY [VERSION]: plan line for a Launchpad binary, or fail
+lp_pkg() {
+	j=$(meta "$LP/ubuntu/+archive/primary?ws.op=getPublishedBinaries&binary_name=$2&exact_match=true&distro_arch_series=$LP/ubuntu/$1/amd64") || return 4
+	ents=$(lp_entries <"$j")
+	[ -n "$ents" ] || return 3
+	if [ -n "${3:-}" ]; then
+		link=$(printf '%s\n' "$ents" | awk -v v="$3" '$1==v{print $2; exit}')
+	else
+		ents=$(printf '%s\n' "$ents" | grep -v ' Proposed$')
+		[ -n "$ents" ] || return 3
+		best=$(printf '%s\n' "$ents" | awk '{print $1}' | vsort | tail -n 1)
+		link=$(printf '%s\n' "$ents" | awk -v v="$best" '$1==v{print $2; exit}')
+	fi
+	[ -n "$link" ] || return 3
+	u=$(meta "$link?ws.op=binaryFileUrls&include_meta=true") || return 4
+	url=$(json_field url <"$u" | head -n 1)
+	sz=$(grep -o '"size": *[0-9]*' "$u" | head -n 1 | sed 's/.*: *//')
+	h=$(json_field sha256 <"$u" | head -n 1)
+	[ -n "$url" ] || return 4
+	plan_line "$url" "${url##*/}" "$sz" "${h:+sha256}" "$h"
+}
+
+resolve_ubuntu() {
+	s=${1%%:*}; v=
+	case $1 in *:*) v=${1#*:} ;; esac
+	case $s in ''|*[!a-z]*) die $E_USAGE "ubuntu: want SERIES[:VERSION], e.g. ubuntu:noble" ;; esac
+	if [ -z "$v" ]; then
+		j=$(meta "$LP/ubuntu/+archive/primary?ws.op=getPublishedBinaries&binary_name=linux-image-generic&exact_match=true&status=Published&distro_arch_series=$LP/ubuntu/$s/amd64") ||
+			die $E_NET "ubuntu: Launchpad query failed"
+		v=$(lp_entries <"$j" | grep -v ' Proposed$' | awk '{print $1}' | vsort | tail -n 1)
+		[ -n "$v" ] || die $E_NOTFOUND "ubuntu: no published linux-image-generic in series '$s'"
+		# the meta package is versioned 6.8.0-151.151 (noble) or 5.15.0.204.176 (older)
+		case $v in
+		*-*) ;;
+		*.*.*.*.*) v=$(printf '%s' "$v" | awk -F. '{print $1 "." $2 "." $3 "-" $4}') ;;
+		esac
+	fi
+	full=
+	case $v in
+	*-*.*) abi=${v%.*}; full=$v ;;
+	*-*) abi=$v ;;
+	*) die $E_USAGE "ubuntu: VERSION is like 6.8.0-31.31 or 6.8.0-31, got '$v'" ;;
+	esac
+	if [ -n "$full" ] && ! lp_pkg "$s" "linux-modules-$abi-generic" "$full" >/dev/null; then
+		full=  # meta version and kernel version can differ; fall back to the ABI
+	fi
+	img=$(lp_pkg "$s" "linux-image-unsigned-$abi-generic" "$full") ||
+		img=$(lp_pkg "$s" "linux-image-$abi-generic" "$full") ||
+		die $E_NOTFOUND "ubuntu: no linux-image for $abi-generic in $s (try: kt-kernel list ubuntu $s)"
+	printf '%s\n' "$img"
+	for b in linux-modules linux-modules-extra; do
+		lp_pkg "$s" "$b-$abi-generic" "$full"
+	done
+	return 0
+}
+
+KOJI=https://kojipkgs.fedoraproject.org/packages/kernel
+resolve_fedora() {
+	v=${1%%-*}; r=
+	case $1 in *-*) r=${1#*-} ;; esac
+	case $v in [0-9]*.[0-9]*.[0-9]*) ;; *) die $E_USAGE "fedora: want X.Y.Z[-REL], e.g. fedora:6.12.9-200.fc41" ;; esac
+	if [ -z "$r" ]; then
+		idx=$(meta "$KOJI/$v/"); rc=$?
+		[ $rc -eq 3 ] && die $E_NOTFOUND "fedora: no kernel $v in koji (try: kt-kernel list fedora ${v%.*})"
+		[ $rc -eq 0 ] || die $E_NET "fedora: cannot read $KOJI/$v/"
+		r=$(href_list "$idx" | grep -E '^[0-9][^/]*\.fc[0-9]+/$' | sed 's|/$||' | vsort | tail -n 1)
+		[ -n "$r" ] || die $E_NOTFOUND "fedora: no Fedora build of $v"
+	fi
+	d=$KOJI/$v/$r/x86_64
+	idx=$(meta "$d/"); rc=$?
+	[ $rc -eq 3 ] && die $E_NOTFOUND "fedora: no x86_64 build at $d/"
+	[ $rc -eq 0 ] || die $E_NET "fedora: cannot read $d/"
+	n=0
+	for p in kernel-core kernel-modules-core kernel-modules kernel-modules-extra; do
+		f=$p-$v-$r.x86_64.rpm
+		href_list "$idx" | grep -qx "$f" || continue
+		plan_line "$d/$f" "$f" "$(head_size "$d/$f")"; n=$((n + 1))
+	done
+	[ $n -gt 0 ] || die $E_NOTFOUND "fedora: no kernel-core rpm in $d/"
+}
+
+# ---------- unpacking ----------
+
+# unpack FILE STAGE
+unpack() {
+	st=$STAGE/.unpack.rc
+	case $1 in
+	*.deb)
+		if have ar; then mem=$(ar t "$1" | grep '^data\.tar' | head -n 1)
+		else mem=$(bsdtar -tf "$1" | grep '^data\.tar' | head -n 1); fi
+		[ -n "$mem" ] || die $E_ERR "$1: no data.tar member"
+		case $mem in
+		*.xz) dc='xz -dc' ;; *.zst) dc='zstd -dcq' ;; *.gz) dc='gzip -dc' ;;
+		*.bz2) dc='bzip2 -dc' ;; *) dc='cat' ;;
+		esac
+		{
+			if have ar; then ar p "$1" "$mem"; else bsdtar -xOf "$1" "$mem"; fi | $dc
+			echo $? >"$st"
+		} | tar -xf - -C "$2" || die $E_ERR "$1: unpack failed"
+		;;
+	*.tar.zst|*.tzst) { zstd -dcq <"$1"; echo $? >"$st"; } | tar -xf - -C "$2" || die $E_ERR "$1: unpack failed" ;;
+	*.tar.xz|*.txz) { xz -dc <"$1"; echo $? >"$st"; } | tar -xf - -C "$2" || die $E_ERR "$1: unpack failed" ;;
+	*.tar.gz|*.tgz) { gzip -dc <"$1"; echo $? >"$st"; } | tar -xf - -C "$2" || die $E_ERR "$1: unpack failed" ;;
+	*.rpm)
+		have bsdtar || die $E_ERR "bsdtar is needed to unpack $1"
+		bsdtar -xf "$1" -C "$2" || die $E_ERR "$1: unpack failed"
+		echo 0 >"$st" ;;
+	*) die $E_USAGE "$1: unknown package type" ;;
+	esac
+	[ "$(cat "$st")" = 0 ] || die $E_ERR "$1: decompression failed (corrupt download? delete it from $CACHE/dl)"
+	rm -f "$st"
+}
+
+# is_bzimage FILE
+is_bzimage() {
+	[ "$(od -An -c -j 514 -N 4 "$1" 2>/dev/null | tr -d ' ')" = HdrS ] &&
+		[ "$(od -An -tx1 -j 510 -N 2 "$1" | tr -d ' ')" = 55aa ]
+}
+
+# bz_banner FILE: the kernel_version string from the bzImage setup header
+bz_banner() {
+	o=$(od -An -tu2 -j 526 -N 2 "$1" | tr -d ' ')
+	[ -n "$o" ] && [ "$o" -gt 0 ] || return 1
+	dd if="$1" bs=$((o + 512)) skip=1 count=1 2>/dev/null | tr '\0' '\n' | head -n 1
+}
+
+# bz_vmlinux BZIMAGE OUT: decompress the payload to an ELF vmlinux
+bz_vmlinux() {
+	ss=$(od -An -tu1 -j 497 -N 1 "$1" | tr -d ' ')
+	[ "$ss" = 0 ] && ss=4
+	po=$(od -An -tu4 -j 584 -N 4 "$1" | tr -d ' ')
+	off=$(( (ss + 1) * 512 + po ))
+	mg=$(dd if="$1" bs=$off skip=1 count=1 2>/dev/null | od -An -tx1 -N 4 | tr -d ' \n')
+	case $mg in
+	28b52ffd) dc='zstd -dcq' ;; fd377a58) dc='xz -dc --single-stream' ;;
+	1f8b*) dc='gzip -dc' ;; 425a68*) dc='bzip2 -dc' ;; 5d00*) dc='xz -dc --format=lzma' ;;
+	02214c18) dc='lz4 -dc' ;; 894c5a4f) dc='lzop -dc' ;; *) return 1 ;;
+	esac
+	have "${dc%% *}" || return 1
+	# the payload is followed by other data, so the decompressor may complain
+	dd if="$1" bs=$off skip=1 2>/dev/null | $dc >"$2" 2>/dev/null
+	[ "$(od -An -c -N 4 "$2" | tr -d ' ')" = 177ELF ]
+}
+
+# ikconfig VMLINUX OUT: extract an embedded config (CONFIG_IKCONFIG)
+ikconfig() {
+	o=$(grep -abo IKCFG_ST "$1" 2>/dev/null | head -n 1 | cut -d: -f1)
+	[ -n "$o" ] || return 1
+	dd if="$1" bs=$((o + 8)) skip=1 2>/dev/null | gzip -dc >"$2" 2>/dev/null
+	head -n 5 "$2" | grep -q 'Kernel Configuration'
+}
+
+# decompress_modules DIR
+decompress_modules() {
+	for z in zst:zstd xz:xz gz:gzip; do
+		e=${z%%:*} t=${z#*:}
+		[ -n "$(find "$1" -name "*.ko.$e" | head -n 1)" ] || continue
+		have "$t" || die $E_ERR "$t is needed to decompress *.ko.$e"
+		find "$1" -name "*.ko.$e" -exec "$t" -dq {} + || die $E_ERR "decompressing *.ko.$e failed"
+	done
+	# zstd keeps the source by default; xz and gzip remove it
+	find "$1" -name '*.ko.zst' -exec rm -f {} +
+}
+
+# depmod_awk DIR: modules.dep from each module's .modinfo depends=
+depmod_awk() {
+	(cd "$1" && find . -name '*.ko' | sed 's|^\./||' |
+		while IFS= read -r f; do
+			printf 'F %s\n' "$f"
+			tr '\0' '\n' <"$f" | sed -n 's/^depends=/D /p' | head -n 1
+		done) | awk '
+	/^F /{ f = substr($0, 3); n = f; sub(/.*\//, "", n); sub(/\.ko$/, "", n); gsub(/-/, "_", n)
+	       if (!(n in path)) { path[n] = f; ord[++cnt] = n }; cur = n; next }
+	/^D /{ d = substr($0, 3); gsub(/-/, "_", d); dep[cur] = d }
+	function visit(m,   i, k, a) {
+		if (m in seen) return; seen[m] = 1
+		k = split(dep[m], a, ",")
+		for (i = 1; i <= k; i++) if (a[i] != "") visit(a[i])
+		if (m != root) post[++np] = m
+	}
+	END {
+		for (i = 1; i <= cnt; i++) {
+			root = ord[i]; np = 0; split("", seen)
+			visit(root)
+			line = path[root] ":"
+			for (j = np; j >= 1; j--) if (post[j] in path) line = line " " path[post[j]]
+			print line
+		}
+	}' >"$1/modules.dep"
+	if [ -f "$1/modules.order" ]; then
+		sed 's/\.ko\.[a-z]*$/.ko/' "$1/modules.order" >"$1/modules.order.tmp" && mv -f "$1/modules.order.tmp" "$1/modules.order"
+	fi
+	# binary indexes and path-based files would be stale now
+	rm -f "$1"/modules.*.bin "$1/modules.symbols" "$1/modules.alias" "$1/modules.softdep" "$1/modules.devname"
+}
+
+# fix_moddep DIR REL SYSTEMMAP: make modules.dep match the decompressed names
+fix_moddep() {
+	if [ -z "${KT_NO_DEPMOD:-}" ] && { have depmod || [ -x /sbin/depmod ] || [ -x /usr/sbin/depmod ]; }; then
+		dm=$(command -v depmod || { [ -x /sbin/depmod ] && echo /sbin/depmod; } || echo /usr/sbin/depmod)
+		b=$STAGE/depmod.$$
+		mkdir -p "$b/lib/modules" "$b/usr/lib/modules"
+		ln -s "$1" "$b/lib/modules/$2"; ln -s "$1" "$b/usr/lib/modules/$2"
+		if [ -n "$3" ]; then "$dm" -a -b "$b" -F "$3" "$2" 2>/dev/null; else "$dm" -a -b "$b" "$2" 2>/dev/null; fi
+		r=$?
+		rm -rf "$b"
+		if [ $r -eq 0 ] && [ -s "$1/modules.dep" ]; then DEPMOD=depmod; return 0; fi
+	fi
+	depmod_awk "$1"; DEPMOD='awk'
+}
+
+# ---------- assembling a kernel dir ----------
+
+# assemble STAGE OUT: STAGE holds unpacked packages; fill OUT
+assemble() {
+	stg=$1 out=$2
+	mods='' rel=''
+	for d in "$stg"/lib/modules/* "$stg"/usr/lib/modules/*; do
+		[ -d "$d/kernel" ] || [ -f "$d/vmlinuz" ] || [ -f "$d/vmlinuz.unsigned" ] || continue
+		mods=$d; rel=${d##*/}; break
+	done
+	vz=
+	if [ -n "$mods" ]; then set -- "$stg/boot/vmlinuz-$rel" "$mods/vmlinuz" "$mods/vmlinuz.unsigned"; else set --; fi
+	for c in "$@" "$stg"/boot/vmlinuz-* "$stg"/boot/vmlinuz; do
+		[ -f "$c" ] && { vz=$c; break; }
+	done
+	[ -n "$vz" ] || die $E_ERR "no vmlinuz in the package(s)"
+	mv -f "$vz" "$out/vmlinuz" && chmod 644 "$out/vmlinuz"
+	finish_dir "$out" "$mods" "$rel" "$stg"
+}
+
+# finish_dir OUT MODSDIR REL STAGE: config, modules, info facts
+finish_dir() {
+	out=$1 mods=$2 rel=$3 stg=$4
+	is_bzimage "$out/vmlinuz" || die $E_ERR "vmlinuz is not an x86 bzImage"
+	BANNER=$(bz_banner "$out/vmlinuz")
+	[ -n "$rel" ] || rel=${BANNER%% *}
+	REL=$rel
+	CONFIG_FROM=none
+	set -- "$stg/boot/config-$rel"
+	[ -n "$mods" ] && set -- "$@" "$mods/config"
+	if [ -n "${HOST_CONFIG:-}" ]; then
+		CONFIG_FROM=$HOST_CONFIG
+	else
+		for c in "$@"; do
+			[ -f "$c" ] && { mv -f "$c" "$out/config"; CONFIG_FROM=package; break; }
+		done
+	fi
+	sm=
+	set -- "$stg/boot/System.map-$rel"
+	[ -n "$mods" ] && set -- "$@" "$mods/System.map"
+	for c in "$@"; do
+		[ -f "$c" ] && { mv -f "$c" "$out/System.map"; sm=$out/System.map; break; }
+	done
+	BTF_FUNCS='' BTF_KTAGS=''
+	need_elf=
+	[ "$CONFIG_FROM" = none ] && need_elf=1
+	have bpftool && need_elf=1
+	if [ -n "$need_elf" ] && bz_vmlinux "$out/vmlinuz" "$out/.vmlinux.$$"; then
+		if [ "$CONFIG_FROM" = none ] && ikconfig "$out/.vmlinux.$$" "$out/config"; then
+			CONFIG_FROM=ikconfig
+		fi
+		if have bpftool && bpftool btf dump file "$out/.vmlinux.$$" >"$out/.btf.$$" 2>/dev/null; then
+			# names of BTF functions, and of those tagged as kfuncs
+			: >"$out/btf.funcs.tmp"; : >"$out/btf.kfuncs.tmp"
+			awk -v f="$out/btf.funcs.tmp" -v k="$out/btf.kfuncs.tmp" '
+				NR == FNR { if (/^\[[0-9]+\] FUNC /) { id = substr($1, 2, length($1) - 2); n = $3; gsub(/'\''/, "", n); name[id] = n; print n > f }; next }
+				/DECL_TAG .bpf_kfunc. / { for (i = 4; i <= NF; i++) if ($i ~ /^type_id=/) { t = $i; sub(/^type_id=/, "", t); print name[t] > k } }
+			' "$out/.btf.$$" "$out/.btf.$$"
+			sort -u "$out/btf.funcs.tmp" >"$out/btf.funcs"; sort -u "$out/btf.kfuncs.tmp" >"$out/btf.kfuncs"
+			rm -f "$out/btf.funcs.tmp" "$out/btf.kfuncs.tmp"
+			BTF_FUNCS=$(wc -l <"$out/btf.funcs" | tr -d ' ')
+			BTF_KTAGS=$(wc -l <"$out/btf.kfuncs" | tr -d ' ')
+		fi
+	fi
+	rm -f "$out/.vmlinux.$$" "$out/.btf.$$"
+	[ "$CONFIG_FROM" = none ] && rm -f "$out/config"
+	NMODS=0 DEPMOD=none
+	if [ -n "$mods" ] && [ -d "$mods/kernel" ] && [ -z "$NOMODS" ]; then
+		rm -rf "$mods/build" "$mods/source"
+		rm -f "$mods/vmlinuz" "$mods/vmlinuz.unsigned" "$mods/config" "$mods/System.map"
+		mv "$mods" "$out/modules" || die $E_ERR "cannot move modules"
+		decompress_modules "$out/modules"
+		fix_moddep "$(cd "$out/modules" && pwd)" "$rel" "$sm"
+		NMODS=$(find "$out/modules" -name '*.ko' | wc -l | tr -d ' ')
+	fi
+}
+
+cfgval() { [ -f "$1/config" ] && sed -n "s/^$2=//p" "$1/config" | head -n 1 | sed 's/^"//; s/"$//'; }
+
+# write_info OUT SOURCE SPEC PLANID PACKAGES
+write_info() {
+	o=$1
+	cc=$(cfgval "$o" CONFIG_CC_VERSION_TEXT)
+	pv=$(cfgval "$o" CONFIG_PAHOLE_VERSION)
+	btf=unknown btfm=unknown
+	# no config: BTF found in the image still answers btf=
+	[ "${BTF_FUNCS:-0}" -gt 0 ] && btf=yes
+	if [ -f "$o/config" ]; then
+		btf=no; [ "$(cfgval "$o" CONFIG_DEBUG_INFO_BTF)" = y ] && btf=yes
+		btfm=no; [ "$(cfgval "$o" CONFIG_DEBUG_INFO_BTF_MODULES)" = y ] && btfm=yes
+	fi
+	ph=
+	case $pv in
+	''|0) ph=${pv:+none} ;;
+	*) ph=$((pv / 100)).$((pv % 100)) ;;
+	esac
+	cfgver=
+	[ -f "$o/config" ] && cfgver=$(sed -n '1,6s/^# Linux\/[^ ]* \([^ ]*\) Kernel Configuration$/\1/p' "$o/config")
+	vm=
+	if [ "$NMODS" -gt 0 ]; then
+		m=$(find "$o/modules" -name dummy.ko | head -n 1)
+		[ -n "$m" ] || m=$(find "$o/modules" -name '*.ko' | head -n 1)
+		vm=$(tr '\0' '\n' <"$m" | sed -n 's/^vermagic=//p' | head -n 1)
+	fi
+	{
+		echo "release=$REL"
+		echo "source=$2"
+		echo "spec=$3"
+		echo "arch=x86_64"
+		echo "banner=$BANNER"
+		echo "config=$CONFIG_FROM"
+		[ -n "$cfgver" ] && echo "config_version=$cfgver"
+		[ -n "$cc" ] && echo "cc=$cc"
+		[ -n "$ph" ] && echo "pahole=$ph"
+		echo "btf=$btf"
+		echo "btf_modules=$btfm"
+		[ -n "$BTF_FUNCS" ] && echo "btf_funcs=$BTF_FUNCS"
+		[ -n "$BTF_KTAGS" ] && echo "btf_kfunc_tags=$BTF_KTAGS"
+		echo "modules=$NMODS"
+		echo "depmod=$DEPMOD"
+		[ -n "$vm" ] && echo "vermagic=$vm"
+		echo "packages=$5"
+		echo "plan=$4"
+	} >"$o/info"
+	# warnings, stored in info and printed on every get
+	{
+		if [ "$CONFIG_FROM" = none ]; then
+			echo "no config: none shipped and the image has no IKCONFIG"
+		elif [ "$btf" = no ]; then
+			echo "no BTF (CONFIG_DEBUG_INFO_BTF unset): CO-RE, fentry/fexit, struct_ops and BTF-based loaders will not work"
+		fi
+		kmaj=${REL%%.*}; kmin=${REL#*.}; kmin=${kmin%%[!0-9]*}
+		case $kmaj$kmin in ''|*[!0-9]*) kv=0 ;; *) kv=$((kmaj * 100 + kmin)) ;; esac
+		if [ "$btf" = yes ]; then
+			case $pv in
+			'') [ -f "$o/config" ] && echo "pahole version not recorded (CONFIG_PAHOLE_VERSION is new in 5.18); BTF feature level unknown" ;;
+			0) ;;
+			*)
+				[ "$pv" -lt 116 ] && echo "pahole $ph < 1.16: BTF has no function prototypes (BTF_KIND_FUNC); fentry/fexit/kfunc users fail"
+				[ "$pv" -lt 119 ] && [ "$btfm" = no ] && echo "pahole $ph < 1.19: no module BTF"
+				[ "$pv" -lt 125 ] && [ "$pv" -ge 116 ] && echo "pahole $ph < 1.25: functions with inconsistent or optimized-away prototypes are not filtered; some function BTF may not match the real ABI"
+				[ "$pv" -lt 127 ] && [ "$kv" -ge 612 ] && [ "$kv" -lt 703 ] &&
+					echo "pahole $ph < 1.27 on $kmaj.$kmin: no bpf_kfunc decl tags in BTF; kfunc prototypes missing from bpftool-generated vmlinux.h and kfunc feature probes"
+				;;
+			esac
+		fi
+		[ "$btf" = yes ] && [ "${BTF_KTAGS:-x}" = 0 ] && [ "$kv" -ge 612 ] &&
+			echo "BTF has 0 bpf_kfunc decl tags (expected on $kmaj.$kmin built with pahole >= 1.27)"
+		xy() { printf '%s' "$1" | sed 's/^\([0-9]*\.[0-9]*\).*/\1/'; }
+		[ -n "$cfgver" ] && [ "$(xy "$cfgver")" != "$(xy "$REL")" ] &&
+			echo "config is for $cfgver but the image is $REL"
+		[ -n "$vm" ] && [ "${vm%% *}" != "$REL" ] && echo "module vermagic '${vm%% *}' does not match release $REL"
+		[ "$NMODS" = 0 ] && [ -z "$NOMODS" ] && echo "no modules in this kernel dir"
+	} | sed 's/^/warn=/' >>"$o/info"
+}
+
+# apply_needs OUT LIST: record need_ lines, print warnings, return 5 on a miss
+apply_needs() {
+	o=$1
+	grep -v '^need_' "$o/info" | grep -v '^warn=need ' >"$o/info.tmp.$$"
+	miss=0
+	if [ -n "$2" ]; then
+		for n in $(printf '%s' "$2" | tr ',' ' '); do
+			case $n in
+			kfunc:*|btf:*)
+				l=$o/btf.kfuncs; [ "${n%%:*}" = btf ] && l=$o/btf.funcs
+				if [ ! -f "$l" ]; then val=unknown
+				elif grep -qxF "${n#*:}" "$l"; then val=y
+				elif [ "${n%%:*}" = kfunc ] && [ ! -s "$l" ] && grep -qxF "${n#*:}" "$o/btf.funcs"; then
+					# no decl tags at all (old pahole): the function exists but
+					# BTF can't say whether it is a kfunc
+					val=untagged
+					echo "warn=need $n: function is in BTF, but this BTF has no kfunc tags, so whether it is a kfunc is unknown here; it is not in a bpftool-generated vmlinux.h" >>"$o/info.tmp.$$"
+				else val=missing; fi ;;
+			*)
+				case $n in CONFIG_*) ;; *) n=CONFIG_$n ;; esac
+				if [ ! -f "$o/config" ]; then val=unknown
+				else
+					val=$(cfgval "$o" "$n")
+					[ -n "$val" ] || val=missing
+				fi ;;
+			esac
+			echo "need_$n=$val" >>"$o/info.tmp.$$"
+			case $val in
+			missing|n|unknown) miss=1; echo "warn=need $n is $val" >>"$o/info.tmp.$$" ;;
+			esac
+		done
+	fi
+	mv -f "$o/info.tmp.$$" "$o/info"
+	sed -n 's/^warn=/kt-kernel: warning: /p' "$o/info" >&2
+	return $miss
+}
+
+# ---------- commands ----------
+
+cmd_get() {
+	spec='' OUTDIR='' need='' PLANONLY='' NOMODS=''
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-o) [ $# -ge 2 ] || die $E_USAGE "-o needs a DIR"; OUTDIR=$2; shift 2 ;;
+		--need) [ $# -ge 2 ] || die $E_USAGE "--need needs a list"; need=$2; shift 2 ;;
+		--need=*) need=${1#--need=}; shift ;;
+		--refresh) REFRESH=1; shift ;;
+		--plan) PLANONLY=1; shift ;;
+		--no-modules) NOMODS=1; shift ;;
+		-h|--help) usage; exit 0 ;;
+		-*) die $E_USAGE "unknown option $1" ;;
+		*) [ -z "$spec" ] || die $E_USAGE "one SPEC only"; spec=$1; shift ;;
+		esac
+	done
+	[ -n "$spec" ] || die $E_USAGE "get needs a SPEC"
+	src=${spec%%:*} arg=
+	case $spec in *:*) arg=${spec#*:} ;; esac
+	case $src in
+	host|mainline|arch|arch-lts|debian|ubuntu|fedora) ;;
+	*)	src=path
+		for p in $(printf '%s' "$spec" | tr ',' ' '); do
+			[ -f "$p" ] || die $E_USAGE "unknown SPEC '$spec' (no such file either)"
+		done ;;
+	esac
+	if [ "$src" != host ] && [ "$src" != path ] && [ -z "$arg" ]; then
+		die $E_USAGE "$src needs a version: $src:VERSION"
+	fi
+	mkdir -p "$CACHE" || die $E_ERR "cannot create $CACHE"
+
+	plan=
+	case $src in
+	host)
+		[ "$(uname -m)" = x86_64 ] || die $E_ERR "host: only x86_64 hosts are supported (uname -m is $(uname -m))"
+		planid="host-$(uname -r | cksum | awk '{print $1}')-$(uname -v | cksum | awk '{print $1}')" ;;
+	path)
+		planid="path-$(for p in $(printf '%s' "$spec" | tr ',' ' '); do ls -lL "$p"; done | cksum | awk '{print $1}')" ;;
+	*)
+		plan=$CACHE/plan/$(keyof "$spec")
+		if [ ! -s "$plan" ] || [ -n "$REFRESH" ]; then
+			mkdir -p "$CACHE/plan"
+			TMPS="$TMPS $plan.tmp.$$"
+			case $src in
+			mainline) resolve_mainline "$arg" ;;
+			arch) resolve_arch linux "$arg" ;;
+			arch-lts) resolve_arch linux-lts "$arg" ;;
+			debian) resolve_debian "$arg" ;;
+			ubuntu) resolve_ubuntu "$arg" ;;
+			fedora) resolve_fedora "$arg" ;;
+			esac >"$plan.tmp.$$" || { r=$?; rm -f "$plan.tmp.$$"; exit $r; }
+			grep -q '^pkg ' "$plan.tmp.$$" || { rm -f "$plan.tmp.$$"; die $E_NOTFOUND "$spec: nothing to fetch"; }
+			mv -f "$plan.tmp.$$" "$plan"
+		fi
+		if [ -n "$PLANONLY" ]; then
+			awk '$1=="pkg"{print $2, $4; if ($4 ~ /^[0-9]+$/) t += $4} END{printf "total %d bytes (%.0f MB)\n", t, t / 1048576}' "$plan"
+			return 0
+		fi
+		planid=$(cksum <"$plan" | awk '{print $1}') ;;
+	esac
+	[ -n "$PLANONLY" ] && { echo "total 0 bytes (local, nothing to download)"; return 0; }
+	[ -n "$OUTDIR" ] || OUTDIR=$CACHE/dirs/$(keyof "$spec")
+	case $OUTDIR in /*) ;; *) OUTDIR=$(pwd)/$OUTDIR ;; esac
+
+	[ -n "$NOMODS" ] && planid=$planid-nomodules
+	if [ -f "$OUTDIR/info" ] && grep -qx "plan=$planid" "$OUTDIR/info" && [ -f "$OUTDIR/vmlinuz" ]; then
+		apply_needs "$OUTDIR" "$need" || { printf '%s\n' "$OUTDIR"; exit $E_NEED; }
+		printf '%s\n' "$OUTDIR"; return 0
+	fi
+	if [ -e "$OUTDIR" ] && [ ! -f "$OUTDIR/info" ] && [ -n "$(ls -A "$OUTDIR" 2>/dev/null)" ]; then
+		die $E_ERR "$OUTDIR exists and is not a kt-kernel dir; pick another -o"
+	fi
+
+	pkgs='' files=''
+	case $src in
+	path) files=$(printf '%s' "$spec" | tr ',' ' '); pkgs=$spec ;;
+	host) ;;
+	*)	while read -r t url name size algo sum; do
+			[ "$t" = pkg ] || continue
+			f=$(fetch_pkg "$src" "$url" "$name" "$size" "$algo" "$sum") || exit $?
+			files="$files $f"; pkgs="$pkgs${pkgs:+ }$name"
+		done <"$plan" ;;
+	esac
+
+	mkdir -p "$(dirname "$OUTDIR")" || die $E_ERR "cannot create $(dirname "$OUTDIR")"
+	tmp=$OUTDIR.kt-tmp.$$
+	TMPS="$TMPS $tmp"
+	rm -rf "$tmp"; mkdir -p "$tmp/out" "$tmp/stage"
+	STAGE=$tmp
+	HOST_CONFIG=
+	case $src in
+	host)
+		r=$(uname -r)
+		vz=
+		for c in "/lib/modules/$r/vmlinuz" "/usr/lib/modules/$r/vmlinuz" "/boot/vmlinuz-$r" /boot/vmlinuz-linux /boot/vmlinuz; do
+			[ -r "$c" ] || continue
+			b=$(bz_banner "$c" 2>/dev/null)
+			[ "${b%% *}" = "$r" ] && { vz=$c; break; }
+		done
+		[ -n "$vz" ] || die $E_ERR "host: no readable vmlinuz for $r (looked in /lib/modules/$r and /boot)"
+		cp "$vz" "$tmp/out/vmlinuz" || die $E_ERR "host: cannot copy $vz"
+		if [ -r /proc/config.gz ] && gzip -dc /proc/config.gz >"$tmp/out/config" 2>/dev/null; then HOST_CONFIG=proc
+		elif [ -r "/boot/config-$r" ]; then cp "/boot/config-$r" "$tmp/out/config"; HOST_CONFIG=boot
+		elif [ -r "/lib/modules/$r/config" ]; then cp "/lib/modules/$r/config" "$tmp/out/config"; HOST_CONFIG=modules
+		fi
+		md=
+		for c in "/lib/modules/$r" "/usr/lib/modules/$r"; do [ -d "$c/kernel" ] && { md=$c; break; }; done
+		mods=
+		if [ -n "$md" ]; then
+			mkdir -p "$tmp/stage/m/$r"
+			for e in "$md"/*; do
+				case ${e##*/} in build|source) continue ;; esac
+				cp -RP "$e" "$tmp/stage/m/$r/" || die $E_ERR "host: cannot copy $e"
+			done
+			mods=$tmp/stage/m/$r
+		fi
+		mkdir -p "$tmp/stage/boot"
+		[ -r "/boot/System.map-$r" ] && cp "/boot/System.map-$r" "$tmp/stage/boot/" 2>/dev/null
+		finish_dir "$tmp/out" "$mods" "$r" "$tmp/stage"
+		pkgs="$vz${md:+ $md}"
+		;;
+	*)	vzonly=
+		for f in $files; do
+			case $f in
+			*.deb|*.rpm|*.pkg.tar.*|*.tar.*|*.tgz|*.txz|*.tzst) unpack "$f" "$tmp/stage" ;;
+			*) is_bzimage "$f" || die $E_USAGE "$f: neither a package nor a bzImage"
+			   vzonly=$f ;;
+			esac
+		done
+		if [ -n "$vzonly" ]; then
+			cp "$vzonly" "$tmp/out/vmlinuz"; chmod 644 "$tmp/out/vmlinuz"
+			finish_dir "$tmp/out" "" "" "$tmp/stage"
+		else
+			assemble "$tmp/stage" "$tmp/out"
+		fi ;;
+	esac
+	write_info "$tmp/out" "$src" "$spec" "$planid" "$pkgs"
+	echo "made=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$tmp/out/info"
+	rm -rf "$tmp/stage"
+	if [ -f "$OUTDIR/info" ] && grep -qx "plan=$planid" "$OUTDIR/info"; then
+		: # a parallel run made the same dir; keep it
+	else
+		if [ -e "$OUTDIR" ]; then
+			if [ -f "$OUTDIR/info" ]; then rm -rf "$OUTDIR"
+			else rmdir "$OUTDIR" 2>/dev/null || die $E_ERR "$OUTDIR is in the way"; fi
+		fi
+		mv "$tmp/out" "$OUTDIR" || die $E_ERR "cannot move result to $OUTDIR"
+	fi
+	rm -rf "$tmp"
+	apply_needs "$OUTDIR" "$need" || { printf '%s\n' "$OUTDIR"; exit $E_NEED; }
+	printf '%s\n' "$OUTDIR"
+}
+
+# print a version list: short lists in full, long ones as tail + file
+emit_list() {
+	lf=$CACHE/meta/list-$1
+	cat >"$lf.tmp.$$" && mv -f "$lf.tmp.$$" "$lf"
+	n=$(wc -l <"$lf" | tr -d ' ')
+	[ "$n" -gt 0 ] || die $E_NOTFOUND "no versions found"
+	if [ "$n" -le 60 ]; then cat "$lf"
+	else tail -n 30 "$lf"; echo "($n versions, newest 30 shown; full list: $lf)"; fi
+}
+
+cmd_list() {
+	[ $# -ge 1 ] || die $E_USAGE "list needs a SOURCE"
+	s=$1 f=${2:-}
+	mkdir -p "$CACHE/meta"
+	re='.*'
+	[ -n "$f" ] && re="^$(printf '%s' "$f" | sed 's/\./\\./g')([.~+-]|\$)"
+	case $s in
+	mainline)
+		idx=$(meta "$MAINLINE/") || die $E_NET "cannot read $MAINLINE/"
+		href_list "$idx" | sed -n 's|^v\([0-9][^/]*\)/$|\1|p' | grep -E "$re" | vsort | emit_list "mainline-$f" ;;
+	arch|arch-lts)
+		p=linux; [ "$s" = arch-lts ] && p=linux-lts
+		idx=$(meta "$ARCH_ARCHIVE/$p/") || die $E_NET "cannot read $ARCH_ARCHIVE/$p/"
+		href_list "$idx" | sed -n "s/^$p-\\([0-9][^-]*-[0-9.]*\\)-x86_64\\.pkg\\.tar\\.[a-z]*\$/\\1/p" |
+			grep -E "$re" | vsort | emit_list "$s-$f" ;;
+	debian)
+		j=$(meta "$SNAP/mr/package/linux/") || die $E_NET "cannot read $SNAP/mr/package/linux/"
+		grep -o '"version":"[^"]*"' "$j" | sed 's/^"version":"//; s/"$//' | grep -E "$re" | vsort | emit_list "debian-$f" ;;
+	ubuntu)
+		[ -n "$f" ] || die $E_USAGE "list ubuntu needs a SERIES (noble, jammy, focal...)"
+		u="$LP/ubuntu/+archive/primary?ws.op=getPublishedSources&source_name=linux&exact_match=true&distro_series=$LP/ubuntu/$f&ws.size=300"
+		all=
+		while [ -n "$u" ]; do
+			j=$(meta "$u") || die $E_NET "Launchpad query failed (series '$f'?)"
+			all="$all
+$(json_field source_package_version <"$j")"
+			u=$(json_field next_collection_link <"$j" | head -n 1)
+		done
+		printf '%s\n' "$all" | grep . | vsort | emit_list "ubuntu-$f" ;;
+	fedora)
+		case $f in
+		*.*.*)
+			idx=$(meta "$KOJI/$f/") || die $E_NOTFOUND "fedora: no kernel $f"
+			href_list "$idx" | sed -n "s|^\\([0-9][^/]*\\.fc[0-9]*\\)/\$|$f-\\1|p" | vsort | emit_list "fedora-$f" ;;
+		*)
+			idx=$(meta "$KOJI/") || die $E_NET "cannot read $KOJI/"
+			href_list "$idx" | sed -n 's|^\([0-9][^/]*\)/$|\1|p' | grep -E "$re" | vsort | emit_list "fedora-$f" ;;
+		esac ;;
+	host) uname -r ;;
+	*) die $E_USAGE "unknown SOURCE '$s' (mainline, arch, arch-lts, debian, ubuntu, fedora)" ;;
+	esac
+}
+
+cmd_info() {
+	[ $# -eq 1 ] || die $E_USAGE "info needs a DIR"
+	[ -f "$1/info" ] || die $E_ERR "$1/info not found"
+	cat "$1/info"
+}
+
+[ $# -ge 1 ] || { usage >&2; exit $E_USAGE; }
+cmd=$1; shift
+case $cmd in
+get) cmd_get "$@" ;;
+list) cmd_list "$@" ;;
+info) cmd_info "$@" ;;
+-h|--help|help) usage ;;
+*) usage >&2; exit $E_USAGE ;;
+esac

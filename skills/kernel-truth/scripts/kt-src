@@ -1,0 +1,798 @@
+#!/bin/sh
+# kt-src: read Linux kernel source and related repositories at any version,
+# one file at a time, without a clone. See kt-src -h.
+
+set -u
+
+UA='kt-src/1'
+CACHE=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}/src
+TTL=${KT_SRC_TTL:-10}
+TAGS_TTL=${KT_SRC_TAGS_TTL:-360}
+MAXF=${KT_SRC_MAX_FILES:-100}
+DEBUG=${KT_SRC_DEBUG:-0}
+OFFLINE=${KT_SRC_OFFLINE:-0}
+REQS=0
+
+usage() {
+	cat <<'EOF'
+usage: kt-src [options] COMMAND ARGS
+
+  cat  REF PATH                  file at a tag, branch or commit
+  ls   REF DIR                   directory listing at REF (subdirectories end in /)
+  grep REF REGEX PATH...         grep -nE in files at REF; a directory means its
+                                 files, one level (at most KT_SRC_MAX_FILES=100)
+  diff REF1 REF2 PATH            unified diff of one file between two refs
+  first REGEX PATH [FROM [TO]]   first release tag where PATH matches REGEX:
+                                 bisects release tags, checks both ends and the
+                                 tag before the answer
+  tags [X.Y]                     release tags, oldest first; with X.Y the tags
+                                 of that series (for linux the stable tags)
+
+options (before or after COMMAND):
+  -r REPO   linux (default; mainline and stable), iproute2, libbpf, bpftool,
+            debian[:PKG] (REF is a Debian version, files have Debian's patches
+            applied; PKG defaults to linux), ubuntu:SERIES (tags only),
+            or a cgit or https://github.com/OWNER/REPO URL
+  -i        grep and first: ignore case
+  -F        grep and first: REGEX is a fixed string
+  -c        tags and first: include -rc tags
+  -v        first: find the first tag where REGEX no longer matches or the
+            file is gone (a removal or a move)
+  -s X.Y    first: search the stable tags of X.Y instead of mainline releases
+
+The first output line names the repo, ref and source URL; the rest is the
+file, listing, grep or diff output (so after cat, file line N is output
+line N+1; kt-src grep gives true line numbers).
+
+Exit codes: 0 ok, 1 no match (grep, first), 2 usage or unsupported,
+3 not present at REF, 4 REF unknown to every source, 5 network or server
+failure (never reported as absent).
+
+Cache: ${KT_CACHE:-~/.cache/kernel-truth}/src. Tags and full hashes are kept
+forever, branches for KT_SRC_TTL minutes (10), tag lists for KT_SRC_TAGS_TTL
+(360). KT_SRC_OFFLINE=1 uses the cache only. KT_SRC_DEBUG=1 logs requests.
+Needs curl. git is optional: tag lists use git ls-remote when git exists,
+otherwise the smart-HTTP ref advertisement over curl.
+EOF
+}
+
+die() {
+	dcode=$1
+	shift
+	printf 'kt-src: %s\n' "$*" >&2
+	exit "$dcode"
+}
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/kt-src.XXXXXX") || die 5 "cannot make a temp directory"
+trap 'rm -rf "$TMPD"' EXIT
+trap 'exit 130' INT TERM
+
+# ---------- repositories ----------
+
+KGIT=https://git.kernel.org/pub/scm
+set_repo() {
+	R_NAME=$1
+	R_LINUX=0
+	R_TAGRE=''
+	R_NOFILES=''
+	case $1 in
+	linux)
+		R_KEY=linux
+		R_SRCS="cgit|$KGIT/linux/kernel/git/stable/linux.git cgit|$KGIT/linux/kernel/git/torvalds/linux.git gh|gregkh/linux gh|torvalds/linux"
+		R_GIT=$KGIT/linux/kernel/git/stable/linux.git
+		R_LINUX=1 ;;
+	iproute2)
+		R_KEY=iproute2
+		R_SRCS="cgit|$KGIT/network/iproute2/iproute2.git gh|iproute2/iproute2"
+		R_GIT=$KGIT/network/iproute2/iproute2.git ;;
+	libbpf | bpftool)
+		R_KEY=$1
+		R_SRCS="gh|libbpf/$1"
+		R_GIT=https://github.com/libbpf/$1.git ;;
+	debian | debian:*)
+		pkg=${1#debian}
+		pkg=${pkg#:}
+		[ -n "$pkg" ] || pkg=linux
+		R_KEY=debian_$pkg
+		R_SRCS="deb|$pkg"
+		R_GIT='' ;;
+	ubuntu:?*)
+		series=${1#ubuntu:}
+		R_KEY=ubuntu_$series
+		R_SRCS=''
+		R_GIT=https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/$series
+		R_TAGRE='^Ubuntu-[0-9]'
+		R_NOFILES="Ubuntu kernel trees can't be read per file: git.launchpad.net and kernel.ubuntu.com answer 403 to web requests for them, and a depth-1 fetch is about 250 MB. Use: git clone --depth 1 --no-checkout --branch TAG $R_GIT" ;;
+	https://github.com/*/* | http://github.com/*/*)
+		or=${1#*://github.com/}
+		or=${or%/}
+		or=${or%.git}
+		R_KEY=gh_$(printf %s "$or" | tr -c 'A-Za-z0-9._-' _)
+		R_SRCS="gh|$or"
+		R_GIT=https://github.com/$or.git ;;
+	http://* | https://*)
+		u=${1%/}
+		R_KEY=$(printf %s "${u#*://}" | tr -c 'A-Za-z0-9._-' _)
+		R_SRCS="cgit|$u"
+		R_GIT=$u ;;
+	*) die 2 "unknown repo: $1 (see kt-src -h)" ;;
+	esac
+}
+
+# ---------- small helpers ----------
+
+# percent-encode characters that matter in a URL path or query value
+penc() { printf %s "$1" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g' -e 's/&/%26/g' -e 's/+/%2B/g'; }
+
+refdir() { printf '%s/%s/%s' "$CACHE" "$R_KEY" "$(printf %s "$1" | sed -e 's/%/%25/g' -e 's#/#%2F#g')"; }
+
+is_hash() { printf %s "$1" | grep -Eq '^[0-9a-f]{40}$'; }
+
+# immutable refs are cached forever
+set_immut() {
+	IMMUT=0
+	case $R_SRCS in deb\|*) IMMUT=1; return ;; esac
+	if is_hash "$1"; then IMMUT=1; return; fi
+	tf="$CACHE/$R_KEY/tags"
+	if [ -s "$tf" ]; then
+		grep -Fxq -- "$1" "$tf" && IMMUT=1
+		return
+	fi
+	printf %s "$1" | grep -Eq '^v?[0-9]+(\.[0-9]+)+(-rc[0-9]+)?$' && IMMUT=1
+}
+
+# fresh FILE [TTL]: cached entry usable
+fresh() {
+	[ -e "$1" ] || return 1
+	[ "$OFFLINE" = 1 ] && return 0
+	[ "$IMMUT" = 1 ] && [ $# -lt 2 ] && return 0
+	[ -n "$(find "$1" -prune -mmin -"${2:-$TTL}" 2>/dev/null)" ]
+}
+
+# put SRCFILE DEST: atomic cache write
+put() {
+	pd=$(dirname "$2")
+	mkdir -p "$pd" || return 1
+	pt=$(mktemp "$pd/.kt.XXXXXX") || return 1
+	cat "$1" >"$pt" && mv -f "$pt" "$2"
+}
+
+putstr() {
+	printf '%s\n' "$1" >"$TMPD/str"
+	put "$TMPD/str" "$2"
+}
+
+# http URL OUT [HEAD]: sets HC (000 on transport failure) and CT
+http() {
+	HC=000
+	CT=''
+	if [ "$OFFLINE" = 1 ]; then
+		LASTERR="offline (KT_SRC_OFFLINE=1): $1"
+		return 1
+	fi
+	REQS=$((REQS + 1))
+	if [ "${3:-}" = HEAD ]; then
+		hw=$(curl -s -L -I -A "$UA" --connect-timeout 15 --max-time 60 -o "$2" -w '%{http_code} %{content_type}' "$1")
+	else
+		hw=$(curl -s -L -A "$UA" --connect-timeout 15 --max-time 180 -o "$2" -w '%{http_code} %{content_type}' "$1")
+	fi
+	hrc=$?
+	HC=${hw%% *}
+	CT=${hw#* }
+	[ "$hrc" -ne 0 ] && HC=000
+	[ "$DEBUG" = 1 ] && printf 'kt-src: GET %s -> %s\n' "$1" "$HC" >&2
+	if [ "$HC" = 000 ]; then
+		LASTERR="curl failed (exit $hrc): $1"
+		return 1
+	fi
+	return 0
+}
+
+# html_error FILE PATH: server sent an HTML page where a file was expected
+html_error() {
+	case $2 in *.html | *.htm | *.xhtml | *.svg | *.xml) return 1 ;; esac
+	case $CT in *html*) return 0 ;; esac
+	dd if="$1" bs=512 count=1 2>/dev/null | grep -iqE '<!doctype html|<html'
+}
+
+# ---------- per-source URLs ----------
+
+debpfx() { case $1 in lib?*) printf %s "$1" | cut -c1-4 ;; *) printf %s "$1" | cut -c1 ;; esac; }
+
+file_url() { # TYPE BASE REF PATH
+	case $1 in
+	cgit) printf '%s/plain/%s?h=%s' "$2" "$(penc "$4")" "$(penc "$3")" ;;
+	gh) printf 'https://raw.githubusercontent.com/%s/%s/%s' "$2" "$(penc "$3")" "$(penc "$4")" ;;
+	deb) printf 'https://sources.debian.org/data/main/%s/%s/%s/%s' "$(debpfx "$2")" "$2" "$(penc "$3")" "$(penc "$4")" ;;
+	esac
+}
+
+dir_url() { # TYPE BASE REF DIR (DIR may be empty)
+	dd=$(penc "$4")
+	case $1 in
+	cgit) printf '%s/plain/%s%s?h=%s' "$2" "$dd" "${dd:+/}" "$(penc "$3")" ;;
+	gh) printf 'https://api.github.com/repos/%s/contents/%s?ref=%s' "$2" "$dd" "$(penc "$3")" ;;
+	deb) printf 'https://sources.debian.org/api/src/%s/%s/%s%s' "$2" "$(penc "$3")" "$dd" "${dd:+/}" ;;
+	esac
+}
+
+# ref_ok I TYPE BASE REF: 0 the source has REF, 4 it doesn't, 1 can't tell
+ref_ok() {
+	rd=$(refdir "$4")
+	fresh "$rd/refok.$1" && return 0
+	fresh "$rd/refbad.$1" "$TTL" && return 4
+	case $2 in
+	cgit)
+		http "$(dir_url cgit "$3" "$4" '')" "$TMPD/ref" || return 1
+		case $HC in
+		200) grep -q '<h2>/</h2>' "$TMPD/ref" || return 1; rr=0 ;;
+		404) grep -q "class='error'>" "$TMPD/ref" || return 1; rr=4 ;;
+		*) LASTERR="HTTP $HC: $(dir_url cgit "$3" "$4" '')"; return 1 ;;
+		esac ;;
+	gh)
+		ru="https://codeload.github.com/$3/tar.gz/$(penc "$4")"
+		http "$ru" "$TMPD/ref" HEAD || return 1
+		case $HC in
+		200) rr=0 ;;
+		404) rr=4 ;;
+		*) LASTERR="HTTP $HC: $ru"; return 1 ;;
+		esac ;;
+	deb)
+		ru=$(dir_url deb "$3" "$4" '')
+		http "$ru" "$TMPD/ref" || return 1
+		[ "$HC" = 200 ] || { LASTERR="HTTP $HC: $ru"; return 1; }
+		if grep -q '"content":' "$TMPD/ref"; then rr=0
+		elif grep -q '"error": *404' "$TMPD/ref"; then rr=4
+		else LASTERR="unexpected reply: $ru"; return 1
+		fi ;;
+	esac
+	if [ "$rr" = 0 ]; then putstr ok "$rd/refok.$1"; else putstr bad "$rd/refbad.$1"; fi
+	return "$rr"
+}
+
+# fetch_src I TYPE BASE REF PATH OUT: 0 got it, 3 absent, 4 unknown ref,
+# 6 is a directory, 1 failure. Sets SURL.
+fetch_src() {
+	SURL=$(file_url "$2" "$3" "$4" "$5")
+	http "$SURL" "$6" || return 1
+	case $HC in
+	200)
+		if html_error "$6" "$5"; then
+			[ "$2" = cgit ] && dd if="$6" bs=200 count=1 2>/dev/null | grep -q '^<html><head><title>/' && return 6
+			LASTERR="HTML page instead of the file: $SURL"
+			return 1
+		fi
+		return 0 ;;
+	404)
+		if [ "$2" = cgit ]; then
+			grep -q "class='error'>Invalid branch" "$6" && return 4
+			grep -q "class='error'>" "$6" || { LASTERR="HTTP 404 without a cgit error: $SURL"; return 1; }
+		fi
+		ref_ok "$1" "$2" "$3" "$4"
+		fr=$?
+		[ "$fr" = 0 ] && return 3
+		return "$fr" ;;
+	*)
+		LASTERR="HTTP $HC: $SURL"
+		return 1 ;;
+	esac
+}
+
+clean_path() {
+	cp_p=$(printf %s "$1" | sed -e 's#^\./##' -e 's#^/*##' -e 's#/*$##' -e 's#//*#/#g')
+	case /$cp_p/ in */../* | */./*) die 2 "bad path: $1" ;; esac
+	printf %s "$cp_p"
+}
+
+need_files() { [ -z "$R_NOFILES" ] || die 2 "$R_NOFILES"; }
+
+# fetch REF PATH: sets F_FILE F_URL F_SRC F_CACHED. Returns 0, 3, 4, 5, 6.
+fetch() {
+	need_files
+	set_immut "$1"
+	frd=$(refdir "$1")
+	ff="$frd/f/$2"
+	F_CACHED=0
+	if fresh "$ff" && [ -f "$frd/u/$2" ]; then
+		F_FILE=$ff
+		F_URL=$(sed -n 1p "$frd/u/$2")
+		F_SRC=$(sed -n 2p "$frd/u/$2")
+		F_CACHED=1
+		return 0
+	fi
+	if fresh "$frd/x/$2"; then
+		F_URL=$(cat "$frd/x/$2")
+		F_CACHED=1
+		return 3
+	fi
+	[ "$OFFLINE" = 1 ] && { LASTERR="offline and not cached: $R_NAME $1 $2"; return 5; }
+	ftry=0
+	while :; do
+		fnet=0
+		fi_=0
+		for fs in $R_SRCS; do
+			fi_=$((fi_ + 1))
+			fetch_src "$fi_" "${fs%%|*}" "${fs#*|}" "$1" "$2" "$TMPD/body"
+			case $? in
+			0)
+				put "$TMPD/body" "$ff" || die 5 "cannot write the cache under $CACHE"
+				printf '%s\n%s\n' "$SURL" "$fi_" >"$TMPD/u"
+				put "$TMPD/u" "$frd/u/$2"
+				rm -f "$frd/x/$2"
+				F_FILE=$ff F_URL=$SURL F_SRC=$fi_
+				return 0 ;;
+			3)
+				putstr "$SURL" "$frd/x/$2"
+				F_URL=$SURL
+				return 3 ;;
+			4) ;;
+			6) F_URL=$SURL; return 6 ;;
+			*) fnet=$((fnet + 1)) ;;
+			esac
+		done
+		[ "$fnet" = 0 ] && return 4
+		[ "$ftry" -ge 1 ] && return 5
+		ftry=1
+		sleep 3
+	done
+}
+
+# ---------- directory listings ----------
+
+# parse a JSON listing (GitHub contents API, sources.debian.org) into names
+json_names() {
+	awk '{ buf = buf $0 } END {
+		k = split(buf, part, /"name": *"/)
+		for (i = 2; i <= k; i++) {
+			n = part[i]; sub(/".*/, "", n); t = ""; s = part[i]
+			e = index(s, "}]"); if (e) s = substr(s, 1, e)
+			while (match(s, /"type": *"[a-z]+"/)) { t = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH) }
+			if (t ~ /"dir"|"directory"/) n = n "/"
+			print n
+		} }' "$1"
+}
+
+unhtml() { sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e "s/&#39;/'/g" -e 's/&quot;/"/g' -e 's/&amp;/\&/g'; }
+
+# list_src I TYPE BASE REF DIR OUT: 0, 3, 4, 7 (not a directory), 1. Sets SURL.
+list_src() {
+	SURL=$(dir_url "$2" "$3" "$4" "$5")
+	http "$SURL" "$TMPD/lbody" || return 1
+	case $HC in
+	200)
+		case $2 in
+		cgit)
+			if grep -q '^<h2>/' "$TMPD/lbody"; then
+				sed -n -e "s#^ *<li><a href='[^']*/?[^']*'>\(.*\)</a></li>\$#\1/#p" \
+					-e "t" -e "s#^ *<li><a href='[^']*'>\(.*\)</a></li>\$#\1#p" "$TMPD/lbody" |
+					grep -v '^\.\./' | unhtml >"$6"
+				return 0
+			fi
+			html_error "$TMPD/lbody" x && { LASTERR="HTML page instead of a listing: $SURL"; return 1; }
+			return 7 ;;
+		gh)
+			case $(dd if="$TMPD/lbody" bs=1 count=1 2>/dev/null) in
+			'[') json_names "$TMPD/lbody" >"$6"; return 0 ;;
+			'{') return 7 ;;
+			esac ;;
+		deb)
+			if grep -q '"content":' "$TMPD/lbody"; then
+				json_names "$TMPD/lbody" >"$6"
+				return 0
+			fi
+			grep -q '"error": *404' "$TMPD/lbody" || return 7
+			ref_ok "$1" deb "$3" "$4"
+			lr=$?
+			[ "$lr" = 0 ] && return 3
+			return "$lr" ;;
+		esac
+		LASTERR="unexpected reply: $SURL"
+		return 1 ;;
+	404)
+		if [ "$2" = cgit ]; then
+			grep -q "class='error'>Invalid branch" "$TMPD/lbody" && return 4
+			grep -q "class='error'>" "$TMPD/lbody" || { LASTERR="HTTP 404 without a cgit error: $SURL"; return 1; }
+		fi
+		ref_ok "$1" "$2" "$3" "$4"
+		lr=$?
+		[ "$lr" = 0 ] && return 3
+		return "$lr" ;;
+	*)
+		LASTERR="HTTP $HC: $SURL"
+		return 1 ;;
+	esac
+}
+
+# list REF DIR: sets L_FILE L_URL. Returns 0, 3, 4, 5, 7.
+list() {
+	need_files
+	set_immut "$1"
+	lrd=$(refdir "$1")
+	lf="$lrd/l/$2/.kt-ls"
+	if fresh "$lf" && [ -f "$lrd/l/$2/.kt-url" ]; then
+		L_FILE=$lf
+		L_URL=$(cat "$lrd/l/$2/.kt-url")
+		return 0
+	fi
+	[ "$OFFLINE" = 1 ] && { LASTERR="offline and not cached: $R_NAME $1 $2/"; return 5; }
+	ltry=0
+	while :; do
+		lnet=0
+		li=0
+		for ls_ in $R_SRCS; do
+			li=$((li + 1))
+			list_src "$li" "${ls_%%|*}" "${ls_#*|}" "$1" "$2" "$TMPD/list"
+			case $? in
+			0)
+				put "$TMPD/list" "$lf" || die 5 "cannot write the cache under $CACHE"
+				putstr "$SURL" "$lrd/l/$2/.kt-url"
+				L_FILE=$lf L_URL=$SURL
+				return 0 ;;
+			3) L_URL=$SURL; return 3 ;;
+			4) ;;
+			7) L_URL=$SURL; return 7 ;;
+			*) lnet=$((lnet + 1)) ;;
+			esac
+		done
+		[ "$lnet" = 0 ] && return 4
+		[ "$ltry" -ge 1 ] && return 5
+		ltry=1
+		sleep 3
+	done
+}
+
+# ---------- tags ----------
+
+# version sort key: numbers in the tag, then rc number (a release sorts after its rcs)
+vsort() {
+	awk '{
+		s = $0; sub(/^[^0-9]*/, "", s); rc = 99999
+		if (match(s, /[-~.]?(rc|pre)[0-9]+/)) { r = substr(s, RSTART, RLENGTH); gsub(/[^0-9]/, "", r); rc = r + 0; s = substr(s, 1, RSTART - 1) substr(s, RSTART + RLENGTH) }
+		n = split(s, a, /[^0-9]+/); k = ""
+		for (i = 1; i <= 8; i++) k = k sprintf("%08d", (i <= n && a[i] != "") ? a[i] : 0)
+		k = substr(k, 1, 24) sprintf("%06d", rc) substr(k, 25)
+		print k " " $0 }' | sort | cut -d' ' -f2-
+}
+
+# all_tags: sets T_FILE (one tag per line, unsorted) and T_FROM
+all_tags() {
+	tdir="$CACHE/$R_KEY"
+	T_FILE="$tdir/tags"
+	IMMUT=0
+	if fresh "$T_FILE" "$TAGS_TTL" && [ -f "$tdir/tags.url" ]; then
+		T_FROM=$(cat "$tdir/tags.url")
+		return 0
+	fi
+	[ "$OFFLINE" = 1 ] && die 5 "offline and no cached tag list for $R_NAME"
+	case $R_SRCS in
+	deb\|*)
+		pkg=${R_SRCS#deb|}
+		T_FROM="https://sources.debian.org/api/src/$pkg/"
+		http "$T_FROM" "$TMPD/t" || die 5 "$LASTERR"
+		[ "$HC" = 200 ] || die 5 "HTTP $HC: $T_FROM"
+		awk '{ s = s $0 } END { n = split(s, a, /"version": *"/)
+			for (i = 2; i <= n; i++) { v = a[i]; sub(/".*/, "", v); print v } }' "$TMPD/t" >"$TMPD/tags"
+		[ -s "$TMPD/tags" ] || die 4 "no versions of $pkg at $T_FROM" ;;
+	*)
+		: >"$TMPD/tags"
+		if command -v git >/dev/null 2>&1; then
+			T_FROM="git ls-remote $R_GIT"
+			[ "$DEBUG" = 1 ] && printf 'kt-src: %s\n' "$T_FROM" >&2
+			REQS=$((REQS + 1))
+			GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$R_GIT" 2>/dev/null |
+				sed -n 's#^[0-9a-f]*[[:space:]]*refs/tags/##p' >"$TMPD/tags"
+		fi
+		if [ ! -s "$TMPD/tags" ]; then
+			T_FROM="$R_GIT/info/refs?service=git-upload-pack"
+			http "$T_FROM" "$TMPD/t" || die 5 "$LASTERR"
+			[ "$HC" = 200 ] || die 5 "HTTP $HC: $T_FROM"
+			tr '\000' '\n' <"$TMPD/t" | sed -n 's#^[0-9a-f]* refs/tags/\([^^]*\)$#\1#p' >"$TMPD/tags"
+			[ -s "$TMPD/tags" ] || die 5 "no tags in the reply from $T_FROM"
+		fi ;;
+	esac
+	put "$TMPD/tags" "$T_FILE" || die 5 "cannot write the cache under $CACHE"
+	putstr "$T_FROM" "$tdir/tags.url"
+}
+
+# release_tags [X.Y]: sorted release tags on stdout (RC=1 adds -rc tags)
+release_tags() {
+	all_tags
+	deb=0
+	case $R_SRCS in deb\|*) deb=1 ;; esac
+	awk -v linux="$R_LINUX" -v deb="$deb" -v series="${1:-}" -v rc="$RC" -v tre="$R_TAGRE" '
+	function q(s) { gsub(/\./, "\\.", s); return s }
+	{
+		t = $0
+		if (tre != "") {
+			if (t !~ tre) next
+			if (series != "" && index(t, "Ubuntu-" series) != 1 && t !~ ("^[^0-9]*" q(series) "([.-]|$)")) next
+			print; next
+		}
+		if (deb) {
+			if (!rc && t ~ /(rc|pre)[0-9]|~exp/) next
+		} else if (t !~ /^v?[0-9]+(\.[0-9]+)*$/ && !(rc && t ~ /^v?[0-9]+(\.[0-9]+)*[-~]?(rc|pre)[0-9]+$/)) next
+		if (linux) {
+			if (t ~ /^v2\.6\.11([.-]|$)/ || t !~ /^v/) next
+			if (series == "") {
+				if (t !~ /^v[0-9]+\.[0-9]+(-rc[0-9]+)?$/ && t !~ /^v2\.6\.[0-9]+(-rc[0-9]+)?$/) next
+			} else if (t !~ ("^v" q(series) "(\\.[0-9]+)?(-rc[0-9]+)?$")) next
+		} else if (series != "" && t !~ ("^v?" q(series) "([.~-]|$)")) next
+		print
+	}' "$T_FILE" | vsort
+}
+
+# ---------- commands ----------
+
+# fetch with error reporting; returns 0 or exits (3 is returned when ABSENT_OK)
+get_or_die() {
+	fetch "$1" "$2"
+	gr=$?
+	case $gr in
+	0) return 0 ;;
+	3) [ "${ABSENT_OK:-0}" = 1 ] && return 3
+		die 3 "$2: not present at $1 in $R_NAME ($F_URL)" ;;
+	4) die 4 "$1: no source knows this ref in $R_NAME" ;;
+	6) die 2 "$2 is a directory at $1; use kt-src ls" ;;
+	*) die 5 "network failure for $R_NAME $1 $2, every source failed; last: $LASTERR" ;;
+	esac
+}
+
+cached_note() { [ "$F_CACHED" = 1 ] && printf ' (cached)'; }
+
+cmd_cat() {
+	[ $# -eq 2 ] || die 2 "usage: kt-src cat REF PATH"
+	p=$(clean_path "$2")
+	get_or_die "$1" "$p"
+	printf '# kt-src %s %s %s%s\n' "$R_NAME" "$1" "$F_URL" "$(cached_note)"
+	cat "$F_FILE"
+}
+
+cmd_ls() {
+	[ $# -eq 1 ] || [ $# -eq 2 ] || die 2 "usage: kt-src ls REF DIR"
+	d=$(clean_path "${2:-}")
+	list "$1" "$d"
+	case $? in
+	0) ;;
+	3) die 3 "${d:-/}: not present at $1 in $R_NAME ($L_URL)" ;;
+	4) die 4 "$1: no source knows this ref in $R_NAME" ;;
+	7) die 2 "$d is a file at $1; use kt-src cat" ;;
+	*) die 5 "network failure for $R_NAME $1 $d/: $LASTERR" ;;
+	esac
+	printf '# kt-src %s %s %s\n' "$R_NAME" "$1" "$L_URL"
+	cat "$L_FILE"
+}
+
+# url template of source I, for grep headers
+src_tmpl() {
+	set -- "$1" "$2"
+	ti=0
+	for ts in $R_SRCS; do
+		ti=$((ti + 1))
+		[ "$ti" = "$1" ] && { file_url "${ts%%|*}" "${ts#*|}" "$2" '@PATH@' | sed 's/@PATH@/{path}/'; return; }
+	done
+}
+
+cmd_grep() {
+	[ $# -ge 3 ] || die 2 "usage: kt-src grep REF REGEX PATH..."
+	gref=$1
+	gre=$2
+	shift 2
+	: >"$TMPD/gout"
+	: >"$TMPD/gfiles"
+	gabsent=0
+	gnet=0
+	gtotal=0
+	for gp in "$@"; do
+		gpc=$(clean_path "$gp")
+		gisdir=0
+		case $gp in */) gisdir=1 ;; esac
+		if [ "$gisdir" = 0 ]; then
+			fetch "$gref" "$gpc"
+			case $? in
+			0) printf '%s\t%s\t%s\n' "$gpc" "$F_SRC" "$F_FILE" >>"$TMPD/gfiles"; continue ;;
+			6) gisdir=1 ;;
+			3) gisdir=2 ;;
+			4) die 4 "$gref: no source knows this ref in $R_NAME" ;;
+			*) printf '# %s: network failure: %s\n' "$gpc" "$LASTERR" >>"$TMPD/gout"; gnet=1; continue ;;
+			esac
+		fi
+		list "$gref" "$gpc"
+		case $? in
+		0) ;;
+		3 | 7) printf '# %s: not present at %s\n' "$gpc" "$gref" >>"$TMPD/gout"; gabsent=$((gabsent + 1)); continue ;;
+		4) die 4 "$gref: no source knows this ref in $R_NAME" ;;
+		*)
+			if [ "$gisdir" = 2 ]; then printf '# %s: not present at %s\n' "$gpc" "$gref" >>"$TMPD/gout"; gabsent=$((gabsent + 1))
+			else printf '# %s/: network failure: %s\n' "$gpc" "$LASTERR" >>"$TMPD/gout"; gnet=1
+			fi
+			continue ;;
+		esac
+		gn=$(grep -cv '/$' "$L_FILE")
+		[ "$gn" -le "$MAXF" ] || die 2 "$gpc/ has $gn files at $gref, more than KT_SRC_MAX_FILES=$MAXF; name files or a smaller directory"
+		grep -v '/$' "$L_FILE" >"$TMPD/glist"
+		while IFS= read -r gf; do
+			gfp=${gpc:+$gpc/}$gf
+			fetch "$gref" "$gfp"
+			case $? in
+			0) printf '%s\t%s\t%s\n' "$gfp" "$F_SRC" "$F_FILE" >>"$TMPD/gfiles" ;;
+			3 | 6) ;;
+			*) printf '# %s: network failure: %s\n' "$gfp" "$LASTERR" >>"$TMPD/gout"; gnet=1 ;;
+			esac
+		done <"$TMPD/glist"
+	done
+	gfirst=''
+	gmatch=0
+	while IFS="$(printf '\t')" read -r gfp gsrc gfile; do
+		gtotal=$((gtotal + 1))
+		[ -n "$gfirst" ] || gfirst=$gsrc
+		[ "$gsrc" = "$gfirst" ] || printf '# %s from %s\n' "$gfp" "$(src_tmpl "$gsrc" "$gref" | sed "s#{path}#$gfp#")" >>"$TMPD/gout"
+		# shellcheck disable=SC2086
+		grep -n $GFLAGS -e "$gre" "$gfile" >"$TMPD/gm"
+		gst=$?
+		[ "$gst" -gt 1 ] && die 2 "grep failed on the pattern: $gre"
+		if [ "$gst" = 0 ]; then
+			gmatch=1
+			awk -v p="$gfp" '{ print p ":" $0 }' "$TMPD/gm" >>"$TMPD/gout"
+		fi
+	done <"$TMPD/gfiles"
+	if [ -n "$gfirst" ]; then
+		printf '# kt-src %s %s %s (%d files)\n' "$R_NAME" "$gref" "$(src_tmpl "$gfirst" "$gref")" "$gtotal"
+	else
+		printf '# kt-src %s %s (no files read)\n' "$R_NAME" "$gref"
+	fi
+	cat "$TMPD/gout"
+	[ "$gnet" = 1 ] && die 5 "some files could not be fetched; results are incomplete"
+	[ "$gmatch" = 1 ] && return 0
+	[ "$gtotal" = 0 ] && [ "$gabsent" -gt 0 ] && exit 3
+	exit 1
+}
+
+cmd_diff() {
+	[ $# -eq 3 ] || die 2 "usage: kt-src diff REF1 REF2 PATH"
+	p=$(clean_path "$3")
+	get_or_die "$1" "$p"
+	d1=$F_FILE u1=$F_URL
+	get_or_die "$2" "$p"
+	d2=$F_FILE u2=$F_URL
+	printf '# kt-src %s %s..%s %s %s\n' "$R_NAME" "$1" "$2" "$u1" "$u2"
+	diff -u "$d1" "$d2" >"$TMPD/d"
+	case $? in
+	0) printf '# identical\n' ;;
+	1) sed -e "1s#.*#--- a/$p	$1#" -e "2s#.*#+++ b/$p	$2#" "$TMPD/d" ;;
+	*) die 5 "diff failed" ;;
+	esac
+}
+
+cmd_tags() {
+	[ $# -le 1 ] || die 2 "usage: kt-src tags [X.Y]"
+	release_tags "${1:-}" >"$TMPD/rt"
+	printf '# kt-src %s tags%s from %s (%d)\n' "$R_NAME" "${1:+ $1}" "$T_FROM" "$(wc -l <"$TMPD/rt")"
+	cat "$TMPD/rt"
+}
+
+# probe TAG: sets P_RES (match/no/absent), P_HIT (1 when the searched-for
+# state holds) and P_URL; exits on failure
+probe() {
+	ABSENT_OK=1
+	get_or_die "$1" "$FPATH"
+	pr=$?
+	ABSENT_OK=0
+	P_URL=$F_URL
+	if [ "$pr" = 3 ]; then
+		P_RES=absent
+	else
+		# shellcheck disable=SC2086
+		grep -q $GFLAGS -e "$FRE" "$F_FILE"
+		gst=$?
+		[ "$gst" -gt 1 ] && die 2 "grep failed on the pattern: $FRE"
+		if [ "$gst" = 0 ]; then P_RES=match; else P_RES=no; fi
+	fi
+	P_HIT=0
+	if [ "$INVERT" = 1 ]; then [ "$P_RES" = match ] || P_HIT=1
+	else [ "$P_RES" = match ] && P_HIT=1
+	fi
+	CHECKED="$CHECKED $1 $P_RES,"
+}
+
+restxt() { case $1 in match) echo 'matches' ;; no) echo 'no match' ;; *) echo 'file not present' ;; esac; }
+
+cmd_first() {
+	[ $# -ge 2 ] && [ $# -le 4 ] || die 2 "usage: kt-src first REGEX PATH [FROM [TO]]"
+	FRE=$1
+	FPATH=$(clean_path "$2")
+	release_tags "$SERIES" >"$TMPD/cand"
+	[ -s "$TMPD/cand" ] || die 2 "no release tags${SERIES:+ for $SERIES} in $R_NAME"
+	lo=1
+	hi=$(wc -l <"$TMPD/cand")
+	if [ $# -ge 3 ]; then
+		lo=$(grep -Fxn -- "$3" "$TMPD/cand" | cut -d: -f1)
+		[ -n "$lo" ] || die 2 "FROM $3 is not in the release tag list (see kt-src tags${SERIES:+ $SERIES}, -c adds -rc tags)"
+	fi
+	if [ $# -ge 4 ]; then
+		hi=$(grep -Fxn -- "$4" "$TMPD/cand" | cut -d: -f1)
+		[ -n "$hi" ] || die 2 "TO $4 is not in the release tag list"
+	fi
+	[ "$lo" -le "$hi" ] || die 2 "FROM is newer than TO"
+	sed -n "${lo},${hi}p" "$TMPD/cand" >"$TMPD/range"
+	n=$((hi - lo + 1))
+	tfrom=$(sed -n 1p "$TMPD/range")
+	tto=$(sed -n "${n}p" "$TMPD/range")
+	if [ "$INVERT" = 1 ]; then what="first tag without $FRE"; state='no match or no file'
+	else what="first $FRE"; state='a match'
+	fi
+	CHECKED=''
+	assume="# assumes the change is monotonic over $tfrom..$tto ($n tags): $state from the answer on and not before; a change that was undone and redone can be missed"
+	probe "$tto"
+	if [ "$P_HIT" != 1 ]; then
+		printf '# kt-src %s %s in %s: not at %s %s\n' "$R_NAME" "$what" "$FPATH" "$tto" "$P_URL"
+		printf '# %s: %s, the newest tag checked\n' "$tto" "$(restxt "$P_RES")"
+		exit 1
+	fi
+	turl=$P_URL
+	if [ "$n" = 1 ]; then
+		printf '# kt-src %s %s in %s: %s %s\n%s\n# only one tag in range\n' "$R_NAME" "$what" "$FPATH" "$tto" "$turl" "$tto"
+		return 0
+	fi
+	probe "$tfrom"
+	if [ "$P_HIT" = 1 ]; then
+		printf '# kt-src %s %s in %s: %s or earlier %s\n%s\n' "$R_NAME" "$what" "$FPATH" "$tfrom" "$P_URL" "$tfrom"
+		printf '# already %s at %s, the oldest tag checked; give an older FROM to look further\n# checked:%s\n' "$(restxt "$P_RES")" "$tfrom" "${CHECKED%,}"
+		return 0
+	fi
+	l=1 h=$n hurl=$turl lurl=$P_URL lres=$P_RES hres=''
+	while [ $((h - l)) -gt 1 ]; do
+		m=$(((l + h) / 2))
+		mt=$(sed -n "${m}p" "$TMPD/range")
+		probe "$mt"
+		if [ "$P_HIT" = 1 ]; then h=$m hurl=$P_URL hres=$P_RES; else l=$m lurl=$P_URL lres=$P_RES; fi
+	done
+	ht=$(sed -n "${h}p" "$TMPD/range")
+	lt=$(sed -n "${l}p" "$TMPD/range")
+	printf '# kt-src %s %s in %s: %s %s\n%s\n' "$R_NAME" "$what" "$FPATH" "$ht" "$hurl" "$ht"
+	[ -n "$hres" ] && [ "$INVERT" = 1 ] && printf '# %s: %s\n' "$ht" "$(restxt "$hres")"
+	printf '# tag before, %s: %s %s\n' "$lt" "$(restxt "$lres")" "$lurl"
+	printf '# checked:%s\n%s\n' "${CHECKED%,}" "$assume"
+}
+
+# ---------- main ----------
+
+REPO=linux
+GFLAGS='-E'
+RC=0
+INVERT=0
+SERIES=''
+CMD=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	-h | --help) usage; exit 0 ;;
+	-r) [ $# -ge 2 ] || die 2 "-r needs a repo"; REPO=$2; shift ;;
+	-r?*) REPO=${1#-r} ;;
+	-i) GFLAGS="$GFLAGS -i" ;;
+	-F) GFLAGS=$(printf %s "$GFLAGS" | sed "s/-E/-F/") ;;
+	-c) RC=1 ;;
+	-v) INVERT=1 ;;
+	-s) [ $# -ge 2 ] || die 2 "-s needs X.Y"; SERIES=$2; shift ;;
+	--) shift; break ;;
+	-?*) die 2 "unknown option: $1 (put -- before a REGEX that starts with -)" ;;
+	*)
+		if [ -z "$CMD" ]; then CMD=$1; else break; fi ;;
+	esac
+	shift
+done
+[ -n "$CMD" ] || { [ $# -gt 0 ] && { CMD=$1; shift; }; }
+[ -n "$CMD" ] || { usage >&2; exit 2; }
+command -v curl >/dev/null 2>&1 || die 2 "curl is required"
+set_repo "$REPO"
+
+case $CMD in
+cat) cmd_cat "$@" ;;
+ls) cmd_ls "$@" ;;
+grep) cmd_grep "$@" ;;
+diff) cmd_diff "$@" ;;
+first) cmd_first "$@" ;;
+tags) cmd_tags "$@" ;;
+*) die 2 "unknown command: $CMD (see kt-src -h)" ;;
+esac
+st=$?
+[ "$DEBUG" = 1 ] && printf 'kt-src: %d requests\n' "$REQS" >&2
+exit "$st"

@@ -1,0 +1,597 @@
+#!/bin/sh
+# kt-vm: run a command as root in a QEMU guest on a chosen kernel, as an
+# ordinary user. Always returns. See -h.
+
+KT_VM_VERSION=1
+
+usage() {
+	cat <<'EOF'
+usage: kt-vm -k KERNEL [options] -- COMMAND [ARGS...]
+Boots KERNEL in QEMU with a root filesystem made from this host's own binaries,
+runs COMMAND as root, powers off. One COMMAND word is run with sh -c, so
+  kt-vm -k host -- 'uname -r; id'   works; several words are exec'd as given.
+KERNEL: a kernel dir (vmlinuz, modules/, info), a /lib/modules/RELEASE dir that
+  holds vmlinuz (its .ko.zst/.xz/.gz modules are fine), a bzImage file, or
+  "host" for /usr/lib/modules/$(uname -r).
+Options:
+  -m MiB     guest memory (default: sized to the image, at most 2048 and half
+             of the host's available memory)
+  -c N       guest CPUs (default 2)
+  -t SEC     kill the command after SEC seconds (default 60). Keep it below
+             your own tool timeout: output is printed when the guest exits.
+  -a ARGS    extra kernel command line
+  -d DIR     copy DIR into the guest at the same path (repeatable); the
+             command starts in the first -d DIR, else in /. Libraries that
+             executables in DIR need are added. Changes are discarded.
+  -b BIN     add a program (name or path) and the libraries it needs
+  -M MOD     load a module (name from the kernel's modules tree, with its
+             dependencies, or a .ko path) before the command
+  -e VAR=VAL set an environment variable for the command (repeatable)
+  -v         also print notes (failed mounts, image, timings) to stderr
+  --tcg      don't use KVM
+  --keep     keep the run directory (images, logs)
+The guest has sh, coreutils, grep, sed, awk, find, ps, mount, ip, tc,
+modprobe, timeout, strace and more when the host has them; add others with -b
+(bpftool, bpftrace, perf...). modprobe works when the kernel has a modules tree.
+Output: the command's stdout and stderr, then one status line on stdout:
+  KT-EXIT n | KT-TIMEOUT | KT-PANIC | KT-HANG | KT-BOOTFAIL
+(PANIC, HANG and BOOTFAIL are followed by the last kernel log lines), then
+  KT-LOG <path of the full kernel log>
+Exit: the command's status (128+signal if killed), 124 timeout, 125 kernel
+panic or hung guest, 126 boot failure, 2 usage error, 3 host-side failure
+(the last two print "kt-vm: cause" on stderr and no KT- line).
+Env: KT_CACHE (cache root), KT_VM_RAM_MAX (MiB above which files go on a disk
+image instead of the initramfs, default 64), CC (compiler for the init).
+Needs: qemu-system-x86_64, cpio, mke2fs (e2fsprogs), ldd, a C compiler with a
+static libc, zstd/xz/gzip for compressed modules. x86_64 guests only.
+EOF
+}
+
+die() { printf 'kt-vm: %s\n' "$*" >&2; exit 3; }
+bad() { printf 'kt-vm: %s\n' "$*" >&2; exit 2; }
+note() { [ "$verbose" = 1 ] && printf 'kt-vm: %s\n' "$*" >&2; return 0; }
+isnum() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
+
+kern='' mem='' cpus=2 tmo=60 kargs='' tcg=0 keep=0 verbose=0
+dirs='' bins='' mods='' envs=''
+nl='
+'
+while [ $# -gt 0 ]; do
+	case $1 in
+	-h | --help) usage; exit 0 ;;
+	-k | -m | -c | -t | -a | -d | -b | -M | -e)
+		[ $# -ge 2 ] || bad "$1 needs a value"
+		case $1 in
+		-k) kern=$2 ;;
+		-m) isnum "$2" || bad "-m needs a number of MiB"; mem=$2 ;;
+		-c) isnum "$2" && [ "$2" -gt 0 ] || bad "-c needs a CPU count"; cpus=$2 ;;
+		-t) isnum "$2" && [ "$2" -gt 0 ] || bad "-t needs seconds > 0"; tmo=$2 ;;
+		-a) kargs="$kargs $2" ;;
+		-d) [ -d "$2" ] || bad "-d $2: not a directory"
+			d=$(cd "$2" && pwd) || bad "-d $2: can't enter"
+			[ "$d" != / ] || bad "-d /: copy something smaller"
+			case $d in *"$nl"*) bad "-d: newline in path" ;; esac
+			dirs="$dirs$d$nl" ;;
+		-b) bins="$bins$2$nl" ;;
+		-M) mods="$mods$2$nl" ;;
+		-e) case $2 in [A-Za-z_]*=*) envs="$envs$2$nl" ;; *) bad "-e needs VAR=VAL" ;; esac ;;
+		esac
+		shift 2 ;;
+	-v) verbose=1; shift ;;
+	--tcg) tcg=1; shift ;;
+	--keep) keep=1; shift ;;
+	--) shift; break ;;
+	-*) bad "unknown option $1 (see -h)" ;;
+	*) break ;;
+	esac
+done
+[ -n "$kern" ] || bad "no kernel: -k DIR|VMLINUZ|host (see -h)"
+[ $# -gt 0 ] || bad "no command (see -h)"
+
+for t in qemu-system-x86_64 cpio mke2fs ldd awk; do
+	command -v "$t" >/dev/null 2>&1 || die "$t not found"
+done
+
+# ---- kernel ----------------------------------------------------------------
+[ "$kern" = host ] && for k in "/usr/lib/modules/$(uname -r)" "/lib/modules/$(uname -r)"; do
+	[ -f "$k/vmlinuz" ] && { kern=$k; break; }
+done
+[ "$kern" = host ] && die "no vmlinuz in /usr/lib/modules/$(uname -r)"
+tree=
+if [ -d "$kern" ]; then
+	kdir=$(cd "$kern" && pwd)
+	vmlinuz=$kdir/vmlinuz
+	[ -f "$vmlinuz" ] || die "$kern: no vmlinuz in it"
+elif [ -f "$kern" ]; then
+	vmlinuz=$(cd "${kern%/*}" 2>/dev/null && pwd)/${kern##*/}
+	case $kern in */*) ;; *) vmlinuz=$(pwd)/$kern ;; esac
+	kdir=${vmlinuz%/*}
+else
+	die "$kern: no such kernel"
+fi
+if [ -f "$kdir/modules/modules.dep" ]; then
+	tree=$kdir/modules
+elif [ -f "$kdir/modules.dep" ] && [ -d "$kdir/kernel" ]; then
+	tree=$kdir
+elif [ -d "$kdir/modules" ]; then
+	die "$kdir/modules has no modules.dep (run depmod)"
+fi
+
+# ---- cache and run dir -----------------------------------------------------
+C=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}/vm
+mkdir -p "$C/img" "$C/runs" "$C/init" "$C/base" || die "can't create $C"
+run=$(mktemp -d "$C/runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || die "mktemp failed"
+qpid='' wpid=''
+cleanup() {
+	[ -n "$wpid" ] && kill "$wpid" 2>/dev/null
+	[ -n "$qpid" ] && kill -9 "$qpid" 2>/dev/null
+	if [ "$keep" = 0 ]; then
+		rm -rf "$run/i" "$run/initrd" "$run/data.ext4" "$run/data.cpio" "$run"/*.tmp \
+			"$run"/out.? "$run"/err.? "$run"/*.list "$run/extra.in" "$run/mp" "$run/mods.all"
+	fi
+}
+trap 'cleanup; exit 130' INT TERM HUP
+ramax=${KT_VM_RAM_MAX:-64}
+isnum "$ramax" || bad "KT_VM_RAM_MAX must be MiB"
+
+# Keep the 30 newest runs.
+ls -dt "$C/runs"/*/ 2>/dev/null | awk 'NR > 30' | while IFS= read -r o; do rm -rf "$o"; done
+
+# Atomic put: put_file TMP FINAL
+put_file() { mv -f "$1" "$2"; }
+
+# ---- init ------------------------------------------------------------------
+src=$0
+case $src in */*) ;; *) src=$(command -v "$0") ;; esac
+initc=${src%/*}/kt-init.c
+[ -f "$initc" ] || die "kt-init.c not found next to $src"
+ikey=$(cksum < "$initc" | awk '{print $1 "-" $2}')
+init=$C/init/kt-init-$ikey
+if [ ! -x "$init" ]; then
+	cc=${CC:-}
+	if [ -z "$cc" ]; then
+		for c in musl-gcc cc gcc clang; do command -v "$c" >/dev/null 2>&1 && { cc=$c; break; }; done
+	fi
+	[ -n "$cc" ] || die "no C compiler for kt-init.c"
+	"$cc" -static -O2 -o "$init.$$.tmp" "$initc" 2>"$run/cc.log" ||
+		die "can't build a static kt-init with $cc (static libc missing?); see $run/cc.log"
+	put_file "$init.$$.tmp" "$init"
+fi
+
+# ---- host files ------------------------------------------------------------
+# Print each path's canonical form: directories resolved, the file kept.
+canon() {
+	awk '{d=$0; sub(/\/[^\/]*$/, "", d); if (d == "") d = "/"; print d "\t" $0}' |
+		sort -u | {
+		last='' cd_=''
+		while IFS='	' read -r d p; do
+			if [ "$d" != "$last" ]; then
+				cd_=$(cd "$d" 2>/dev/null && pwd -P) || cd_=$d
+				last=$d
+			fi
+			[ "$cd_" = / ] && cd_=
+			printf '%s/%s\n' "$cd_" "${p##*/}"
+		done
+	}
+}
+# Interpreters of scripts and shared libraries of ELF files (paths on stdin).
+deps() {
+	tr '\n' '\0' | xargs -0 awk 'FNR == 1 { if (/^#!/) { sub(/^#! */, ""); print $1; if ($1 ~ /\/env$/ && $2 != "") print "ENV " $2 } nextfile }' 2>/dev/null |
+		while read -r a b; do
+			if [ "$a" = ENV ]; then
+				for d in /usr/bin /usr/sbin /bin /sbin; do [ -x "$d/$b" ] && { echo "$d/$b"; break; }; done
+			elif [ -f "$a" ]; then echo "$a"; fi
+		done
+}
+libs() { # ELF paths on stdin -> library paths; "not found" go to $run/missing
+	tr '\n' '\0' | xargs -0 ldd 2>/dev/null | awk -v miss="$run/missing" '
+		/:$/ { f = $1; sub(/:$/, "", f); next }
+		$2 == "=>" && $3 == "not" { print $1 " (needed by " f ")" >> miss; next }
+		$2 == "=>" && $3 ~ /^\// { print $3 }
+		$1 ~ /^\// { print $1 }'
+}
+closure() { # paths on stdin -> those paths, their interpreters, and libraries
+	cat > "$run/cl.tmp"
+	deps < "$run/cl.tmp" > "$run/cl2.tmp"
+	cat "$run/cl.tmp" "$run/cl2.tmp" | libs > "$run/cl3.tmp"
+	cat "$run/cl.tmp" "$run/cl2.tmp" "$run/cl3.tmp" | canon
+	rm -f "$run/cl.tmp" "$run/cl2.tmp" "$run/cl3.tmp"
+}
+# Paths on stdin -> cpio on stdout (parents first, files dereferenced, root-owned).
+mkcpio() {
+	awk '{ n = split($0, a, "/"); p = ""; for (i = 2; i < n; i++) { p = p "/" a[i]; if (!(p in s)) { s[p]; print substr(p, 2) } } print substr($0, 2) }' |
+		awk '!seen[$0]++' | (cd / && cpio -o -H newc -R 0:0 -L --quiet)
+}
+sizes() { tr '\n' '\0' | xargs -0 ls -lnL 2>/dev/null | awk '{s += $5} END {printf "%d\n", s / 1024}'; }
+
+tools='sh bash ls cat cp mv rm mkdir rmdir ln chmod chown chgrp touch head tail cut paste join sort uniq wc tr tee env echo printf test [ true false sleep date dd df du stat readlink realpath basename dirname seq yes xargs id whoami groups uname hostname nproc timeout kill pkill pgrep pidof ps top free uptime watch grep egrep fgrep sed awk gawk mawk find diff cmp comm md5sum sha1sum sha256sum cksum base64 od hexdump strings gzip gunzip zcat xz unxz xzcat zstd unzstd zstdcat bzip2 bunzip2 bzcat tar cpio mount umount mountpoint findmnt losetup lsblk blkid ip tc ss bridge ethtool nstat ping modprobe insmod rmmod lsmod modinfo depmod sysctl dmesg mknod mkfifo sync nsenter unshare chroot setsid taskset nice ionice renice flock prlimit chrt getconf expr tac nl fold shuf split truncate fallocate install mktemp which strace capsh getcap setcap ldd less more vi lscpu'
+tpaths=
+for t in $tools; do
+	for d in /usr/bin /usr/sbin /bin /sbin; do
+		if [ -f "$d/$t" ] && [ -x "$d/$t" ]; then tpaths="$tpaths$d/$t$nl"; break; fi
+	done
+done
+[ -n "$tpaths" ] || die "no host tools found"
+bkey=$( { echo "v$KT_VM_VERSION"; printf '%s' "$tpaths" | tr '\n' '\0' | xargs -0 ls -lnL; ls -lnL /etc/ld.so.cache 2>/dev/null; } | cksum | awk '{print $1 "-" $2}')
+blist=$C/base/$bkey.list
+if [ ! -f "$blist" ]; then
+	{ printf '%s' "$tpaths"; [ -f /etc/ld.so.cache ] && echo /etc/ld.so.cache; } | closure | sort -u > "$blist.$$.tmp"
+	put_file "$blist.$$.tmp" "$blist"
+fi
+modprobe=
+case $tpaths in *"/modprobe$nl"*) modprobe=$(printf '%s' "$tpaths" | grep '/modprobe$' | canon) ;; esac
+
+# Extra: -b programs, and libraries for executables in -d dirs.
+: > "$run/extra.in"
+if [ -n "$bins" ]; then
+	printf '%s' "$bins" | while IFS= read -r b; do
+		case $b in
+		*/*) [ -f "$b" ] || { echo "-b $b: no such file" > "$run/err"; break; }
+			case $b in /*) p=$b ;; *) p=$(cd "${b%/*}" && pwd)/${b##*/} ;; esac ;;
+		*) p=$(command -v "$b" 2>/dev/null)
+			case $p in /*) ;; *) echo "-b $b: not found in PATH" > "$run/err"; break ;; esac ;;
+		esac
+		echo "$p"
+	done >> "$run/extra.in"
+	[ -f "$run/err" ] && bad "$(cat "$run/err")"
+fi
+if [ -n "$dirs" ]; then
+	printf '%s' "$dirs" | while IFS= read -r d; do
+		find "$d" -name .git -prune -o -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) -print
+	done | libs | awk -v dl="$dirs" 'BEGIN { n = split(dl, d, "\n") }
+		{ for (i = 1; i <= n; i++) if (d[i] != "" && index($0, d[i] "/") == 1) next; print }' >> "$run/extra.in"
+fi
+[ -s "$run/missing" ] && sort -u "$run/missing" | sed 's/^/kt-vm: library not found: /' >&2
+xlist=$run/extra.list
+if [ -s "$run/extra.in" ]; then
+	closure < "$run/extra.in" | sort -u | awk 'NR == FNR { b[$0]; next } !($0 in b)' "$blist" - > "$xlist"
+	# The given -b path too, when its directory is a symlink.
+	printf '%s' "$bins" | grep / | while IFS= read -r b; do
+		case $b in /*) echo "$b" ;; *) echo "$(cd "${b%/*}" && pwd)/${b##*/}" ;; esac
+	done | awk 'NR == FNR { x[$0]; next } !($0 in x)' "$xlist" - > "$run/given.tmp"
+	cat "$run/given.tmp" >> "$xlist"
+	rm -f "$run/given.tmp"
+else
+	: > "$xlist"
+fi
+
+bsum=$(tr '\n' '\0' < "$blist" | xargs -0 cksum 2>/dev/null | cksum | awk '{print $1 "-" $2}')
+xsum=none
+[ -s "$xlist" ] && xsum=$(tr '\n' '\0' < "$xlist" | xargs -0 cksum 2>/dev/null | cksum | awk '{print $1 "-" $2}')
+bkb=$(sizes < "$blist")
+xkb=0
+[ -s "$xlist" ] && xkb=$(sizes < "$xlist")
+dkb=0
+[ -n "$dirs" ] && dkb=$(printf '%s' "$dirs" | tr '\n' '\0' | xargs -0 du -sk | awk '{s += $1} END {print s + 0}')
+syskb=$((bkb + xkb))
+limkb=$((ramax * 1024))
+
+# ext4 image from a cpio file: mkext4 CPIO IMG KB FILES
+mkext4() {
+	sz=$(($3 + $3 / 5 + $4 * 2 + 32768))
+	set -- "$1" "$2" "$sz" "$(($4 + $4 / 4 + 1024))"
+	mke2fs -q -F -t ext4 -O ^has_journal,^orphan_file -I 256 -b 4096 -m 0 -N "$4" -E root_owner=0:0,nodiscard -d "$1" "$2" "${3}k" 2>"$run/mke2fs.log" ||
+		mke2fs -q -F -t ext4 -O ^has_journal -I 256 -b 4096 -m 0 -N "$4" -E root_owner=0:0,nodiscard -d "$1" "$2" "${3}k" 2>"$run/mke2fs.log"
+}
+nfiles() { wc -l < "$1" | awk '{print $1}'; }
+
+mode=ram data=0
+if [ "$syskb" -gt "$limkb" ]; then
+	mode=disk data=$([ -n "$dirs" ] && echo 1 || echo 0)
+elif [ $((syskb + dkb)) -gt "$limkb" ]; then
+	data=1
+fi
+touch_cache() { touch "$@" 2>/dev/null; }
+if [ "$mode" = ram ]; then
+	bcpio=$C/img/base-$bsum.cpio
+	if [ ! -f "$bcpio" ]; then
+		mkcpio < "$blist" > "$bcpio.$$.tmp" || die "cpio of base files failed"
+		put_file "$bcpio.$$.tmp" "$bcpio"
+	fi
+	touch_cache "$bcpio"
+	xcpio=
+	if [ "$xsum" != none ]; then
+		xcpio=$C/img/extra-$xsum.cpio
+		if [ ! -f "$xcpio" ]; then
+			mkcpio < "$xlist" > "$xcpio.$$.tmp" || die "cpio of -b files failed"
+			put_file "$xcpio.$$.tmp" "$xcpio"
+		fi
+		touch_cache "$xcpio"
+	fi
+else
+	sysimg=$C/img/sys-$bsum-$xsum.ext4
+	if [ ! -f "$sysimg" ]; then
+		cat "$blist" "$xlist" | sort -u > "$run/sys.list"
+		mkcpio < "$run/sys.list" > "$run/sys.cpio.tmp" || die "cpio of system files failed"
+		mkext4 "$run/sys.cpio.tmp" "$sysimg.$$.tmp" "$syskb" "$(nfiles "$run/sys.list")" ||
+			die "mke2fs failed: $(tail -1 "$run/mke2fs.log")"
+		rm -f "$run/sys.cpio.tmp"
+		put_file "$sysimg.$$.tmp" "$sysimg"
+	fi
+	touch_cache "$sysimg"
+fi
+
+# -d dirs: always fresh.
+if [ -n "$dirs" ]; then
+	printf '%s' "$dirs" | while IFS= read -r d; do
+		find "$d" -print
+	done | awk '{ n = split($0, a, "/"); p = ""; for (i = 2; i < n; i++) { p = p "/" a[i]; if (!(p in s)) { s[p]; print substr(p, 2) } } print substr($0, 2) }' |
+		awk '!seen[$0]++' > "$run/dirs.list"
+	(cd / && cpio -o -H newc -R 0:0 --quiet < "$run/dirs.list") > "$run/data.cpio" 2>"$run/cpio.log" ||
+		die "cpio of -d dirs failed: $(tail -1 "$run/cpio.log")"
+	if [ "$data" = 1 ]; then
+		mkext4 "$run/data.cpio" "$run/data.ext4" "$dkb" "$(nfiles "$run/dirs.list")" ||
+			die "mke2fs of -d dirs failed: $(tail -1 "$run/mke2fs.log")"
+		rm -f "$run/data.cpio"
+	fi
+fi
+
+# Modules tree as a read-only disk, cached.
+modimg=
+if [ -n "$tree" ]; then
+	mkey=$( { echo "$tree"; (cd "$tree" && find . \( -path ./build -o -path ./source \) -prune -o -type f -exec ls -ln {} +); } | cksum | awk '{print $1 "-" $2}')
+	modimg=$C/img/mods-$mkey.ext4
+	if [ ! -f "$modimg" ] || [ -n "$(find "$tree" \( -path "$tree/build" -o -path "$tree/source" \) -prune -o -newer "$modimg" -print 2>/dev/null | head -n 1)" ]; then
+		(cd "$tree" && find . \( -path ./build -o -path ./source \) -prune -o -print | cpio -o -H newc -R 0:0 --quiet) > "$run/mods.cpio.tmp" ||
+			die "cpio of $tree failed"
+		mkb=$(($(wc -c < "$run/mods.cpio.tmp") / 1024))
+		mkext4 "$run/mods.cpio.tmp" "$modimg.$$.tmp" "$mkb" "$(cpio -it --quiet < "$run/mods.cpio.tmp" | wc -l)" ||
+			die "mke2fs of modules failed: $(tail -1 "$run/mke2fs.log")"
+		rm -f "$run/mods.cpio.tmp"
+		put_file "$modimg.$$.tmp" "$modimg"
+	fi
+	touch_cache "$modimg"
+fi
+
+# ---- run initramfs ---------------------------------------------------------
+I=$run/i
+mkdir -p "$I/kt/etc" "$I/kt/b" "$I/kt/m"
+cp "$init" "$I/init"
+# module NAME -> its file and its dependencies (relative to $tree), deps first
+modpaths() {
+	awk -v want="$1" '
+	function norm(p, b) { b = p; sub(/.*\//, "", b); sub(/\.ko(\.[a-z0-9]+)?$/, "", b); gsub(/-/, "_", b); return b }
+	BEGIN { gsub(/-/, "_", want) }
+	FILENAME ~ /modules\.dep$/ { f = $1; sub(/:$/, "", f); if (norm(f) == want) { for (i = NF; i >= 2; i--) print $i; print f; found = 1; exit } }
+	END { if (!found) exit 1 }' "$tree/modules.dep"
+}
+alias_of() { awk -v a="$1" '$1 == "alias" && $2 == a { print $3; exit }' "$tree/modules.alias" 2>/dev/null; }
+n=0
+addko() { # SRC DESTDIR LIST
+	n=$((n + 1))
+	b=${1##*/}
+	b=${b%.zst}; b=${b%.xz}; b=${b%.gz}
+	o=$2/$n-$b
+	case $1 in
+	*.zst) zstd -q -d -c "$1" > "$I$o" ;;
+	*.xz) xz -d -c "$1" > "$I$o" ;;
+	*.gz) gzip -d -c "$1" > "$I$o" ;;
+	*) cp "$1" "$I$o" ;;
+	esac || die "can't decompress $1"
+	echo "$o" >> "$I/kt/$3"
+}
+: > "$I/kt/boot"
+: > "$I/kt/load"
+if [ -n "$tree" ]; then
+	boot="virtio_pci virtio_console virtio_rng"
+	[ "$mode" = disk ] || [ "$data" = 1 ] || [ -n "$modimg" ] && boot="$boot crc32c_generic crc32c_intel virtio_blk ext4"
+	for m in $boot; do
+		modpaths "$m" > "$run/mp" 2>/dev/null || continue
+		while IFS= read -r p; do addko "$tree/$p" /kt/b boot; done < "$run/mp"
+	done
+fi
+if [ -n "$mods" ]; then
+	printf '%s' "$mods" | while IFS= read -r m; do
+		case $m in
+		*/*)
+			[ -f "$m" ] || { echo "-M $m: no such file" > "$run/err"; break; }
+			if [ -n "$tree" ] && command -v modinfo >/dev/null 2>&1; then
+				for dep in $(modinfo -F depends "$m" 2>/dev/null | tr ',' ' '); do modpaths "$dep"; done
+			fi > "$run/mp"
+			echo "ABS $m" >> "$run/mp" ;;
+		*)
+			[ -n "$tree" ] || { echo "-M $m: this kernel has no modules tree" > "$run/err"; break; }
+			if ! modpaths "$m" > "$run/mp"; then
+				a=$(alias_of "$m")
+				if [ -n "$a" ] && modpaths "$a" > "$run/mp"; then :
+				elif grep -q "/$(printf '%s' "$m" | tr - _)\.ko\|/$m\.ko" "$tree/modules.builtin" 2>/dev/null; then
+					: > "$run/mp"
+				else
+					echo "-M $m: not in $tree/modules.dep" > "$run/err"; break
+				fi
+			fi ;;
+		esac
+		cat "$run/mp"
+	done | awk '!seen[$0]++' > "$run/mods.all"
+	[ -f "$run/err" ] && bad "$(cat "$run/err")"
+	while IFS= read -r p; do
+		case $p in ABS\ *) addko "${p#ABS }" /kt/m load ;; *) addko "$tree/$p" /kt/m load ;; esac
+	done < "$run/mods.all"
+fi
+
+cwd=/
+[ -n "$dirs" ] && cwd=$(printf '%s' "$dirs" | sed -n 1p)
+{
+	echo "timeout=$tmo"
+	echo "grace=2"
+	echo "cwd=$cwd"
+	echo "hostname=kt-vm"
+	echo "root=$mode"
+	echo "data=$data"
+	echo "mods=$([ -n "$modimg" ] && echo 1 || echo 0)"
+	echo "modprobe=$modprobe"
+} > "$I/kt/conf"
+if [ $# -eq 1 ]; then printf '%s\0' /bin/sh -c "$1"; else printf '%s\0' "$@"; fi > "$I/kt/argv"
+{
+	printf '%s\0' PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root USER=root LOGNAME=root SHELL=/bin/sh TERM=dumb
+	[ -n "$envs" ] && printf '%s' "$envs" | while IFS= read -r e; do printf '%s\0' "$e"; done
+} > "$I/kt/env"
+[ -n "$dirs" ] && printf '%s' "$dirs" | tr '\n' '\0' > "$I/kt/ddirs"
+for l in /bin /sbin /lib /lib32 /lib64 /libx32 /usr/sbin /usr/lib64 /usr/lib32; do
+	[ -h "$l" ] || continue
+	t=$(ls -ld "$l" | sed 's/.* -> //')
+	case $t in /*)
+		up=$(printf '%s' "${l%/*}" | sed 's|/[^/]*|../|g')
+		t=$up${t#/} ;;
+	esac
+	echo "$l $t"
+done > "$I/kt/links"
+printf "/etc/mtab ../proc/self/mounts\n/var/run ../run\n/var/lock ../run/lock\n" >> "$I/kt/links"
+printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n' > "$I/kt/etc/passwd"
+printf 'root:x:0:\ntty:x:5:\nnobody:x:65534:\n' > "$I/kt/etc/group"
+printf '127.0.0.1 localhost kt-vm\n::1 localhost\n' > "$I/kt/etc/hosts"
+printf 'passwd: files\ngroup: files\nshadow: files\nhosts: files\n' > "$I/kt/etc/nsswitch.conf"
+echo kt-vm > "$I/kt/etc/hostname"
+(cd "$I" && find . | cpio -o -H newc -R 0:0 --quiet) > "$run/run.cpio" || die "cpio of the init failed"
+if [ "$mode" = ram ]; then
+	cat "$bcpio" ${xcpio:+"$xcpio"} > "$run/initrd"
+	[ -n "$dirs" ] && [ "$data" = 0 ] && cat "$run/data.cpio" >> "$run/initrd"
+	cat "$run/run.cpio" >> "$run/initrd"
+	rm -f "$run/data.cpio"
+else
+	mv "$run/run.cpio" "$run/initrd"
+fi
+rm -f "$run/run.cpio"
+rm -rf "$I"
+initkb=$(($(wc -c < "$run/initrd") / 1024))
+
+# ---- machine ---------------------------------------------------------------
+avail=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)
+isnum "$avail" || avail=4096
+if [ -z "$mem" ]; then
+	mem=$((512 + 3 * initkb / 1024))
+	[ "$mem" -lt 1024 ] && mem=1024
+	[ "$mem" -gt 2048 ] && mem=2048
+	[ "$mem" -gt $((avail / 2)) ] && mem=$((avail / 2))
+	[ "$mem" -lt 256 ] && die "only ${avail} MiB available on the host"
+fi
+if [ "$tcg" = 0 ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+	accel="-accel kvm -cpu host"
+	bootmax=60
+else
+	[ "$tcg" = 0 ] && echo "kt-vm: /dev/kvm not usable, using TCG (slow)" >&2
+	accel="-accel tcg -cpu max"
+	bootmax=300
+fi
+
+set -- -nodefaults -no-user-config -no-reboot -display none $accel -m "$mem" -smp "$cpus" \
+	-kernel "$vmlinuz" -initrd "$run/initrd" \
+	-append "console=ttyS0 panic=-1 8250.nr_uarts=4 $kargs" \
+	-serial "file:$run/console.log" -serial "file:$run/out.s" -serial "file:$run/err.s" -serial "file:$run/ctl.s" \
+	-device virtio-serial-pci,id=vs \
+	-chardev "file,id=ko,path=$run/out.v" -device virtserialport,bus=vs.0,chardev=ko,name=kt.out \
+	-chardev "file,id=ke,path=$run/err.v" -device virtserialport,bus=vs.0,chardev=ke,name=kt.err \
+	-chardev "file,id=kc,path=$run/ctl.v" -device virtserialport,bus=vs.0,chardev=kc,name=kt.ctl \
+	-chardev "file,id=kl,path=$run/kmsg.v" -device virtserialport,bus=vs.0,chardev=kl,name=kt.log \
+	-device virtio-rng-pci
+[ "$mode" = disk ] && set -- "$@" -drive "if=none,id=dsys,format=raw,snapshot=on,file=$sysimg" -device virtio-blk-pci,drive=dsys,serial=ktsys
+[ "$data" = 1 ] && set -- "$@" -drive "if=none,id=ddata,format=raw,snapshot=on,file=$run/data.ext4" -device virtio-blk-pci,drive=ddata,serial=ktdata
+[ -n "$modimg" ] && set -- "$@" -drive "if=none,id=dmods,format=raw,readonly=on,file=$modimg" -device virtio-blk-pci,drive=dmods,serial=ktmods
+: > "$run/ctl.v"
+: > "$run/ctl.s"
+
+t0=$(date +%s)
+TMPDIR=$run qemu-system-x86_64 "$@" </dev/null >"$run/qemu.out" 2>&1 &
+qpid=$!
+# Watchdog: kill QEMU if the guest never starts the command, or runs past
+# the timeout plus the guest's own kill grace, or doesn't power off after
+# reporting.
+(
+	trap 'exit 0' TERM
+	i=0 runat='' endat=''
+	while kill -0 "$qpid" 2>/dev/null; do
+		sleep 1 &
+		wait $!
+		i=$((i + 1))
+		if [ -z "$runat" ] && grep -q '^RUN' "$run/ctl.v" "$run/ctl.s" 2>/dev/null; then runat=$i; fi
+		if [ -z "$endat" ] && grep -q '^EXIT\|^TIMEOUT\|^ERR' "$run/ctl.v" "$run/ctl.s" 2>/dev/null; then endat=$i; fi
+		lim=$bootmax
+		[ -n "$runat" ] && lim=$((runat + tmo + 10))
+		[ -n "$endat" ] && lim=$((endat + 5))
+		if [ "$i" -ge "$lim" ]; then
+			echo "$i" > "$run/killed"
+			kill "$qpid" 2>/dev/null
+			sleep 2
+			kill -9 "$qpid" 2>/dev/null
+			exit 0
+		fi
+	done
+) </dev/null >/dev/null 2>&1 &
+wpid=$!
+wait "$qpid"
+qrc=$?
+qpid=
+kill "$wpid" 2>/dev/null
+wait "$wpid" 2>/dev/null
+wpid=
+t1=$(date +%s)
+
+# ---- results ---------------------------------------------------------------
+cat "$run/ctl.v" "$run/ctl.s" 2>/dev/null | tr -d '\r' > "$run/ctl"
+if [ -s "$run/kmsg.v" ]; then
+	mv "$run/kmsg.v" "$run/kernel.log"
+else
+	tr -d '\r' < "$run/console.log" > "$run/kernel.log" 2>/dev/null
+fi
+rm -f "$run/console.log" "$run/kmsg.v"
+cat "$run/out.v" "$run/out.s" 2>/dev/null
+cat "$run/err.v" "$run/err.s" >&2 2>/dev/null
+grep '^ERR ' "$run/ctl" | sed 's/^ERR /kt-vm: /' >&2
+if [ "$verbose" = 1 ]; then
+	grep '^NOTE ' "$run/ctl" | sed 's/^NOTE /kt-vm: /' >&2
+	st=$(awk '$1 == "START" {print $2}' "$run/ctl")
+	rt=$(awk '$1 == "RUN" {print $2}' "$run/ctl")
+	et=$(awk '$1 == "EXIT" {print $3} $1 == "TIMEOUT" {print $2}' "$run/ctl")
+	acc=kvm
+	case $accel in *tcg*) acc=tcg ;; esac
+	img="initramfs ${initkb}K"
+	[ "$mode" = disk ] && img="disk $((syskb / 1024))M + initramfs ${initkb}K"
+	[ "$data" = 1 ] && img="$img + data disk $((dkb / 1024))M"
+	[ -n "$modimg" ] && img="$img + modules disk"
+	note "$acc, ${mem}M, $cpus cpu, $img, channel $(awk '$1 == "START" {print $3}' "$run/ctl")"
+	note "guest uptime: init ${st:-?}s, command start ${rt:-?}s, end ${et:-?}s; host wall $((t1 - t0))s"
+fi
+# The kernel log around the failure: from the first oops/panic line (20 lines),
+# else the last 20 lines.
+tailk() {
+	grep -v '^$' "$run/kernel.log" 2>/dev/null > "$run/k.tmp"
+	f=$(grep -n -m 1 -E 'Kernel panic|BUG:|Oops|general protection|Unable to handle|watchdog: |hung_task|INFO: task' "$run/k.tmp" | cut -d: -f1)
+	if [ -n "$f" ]; then sed -n "$f,$((f + 19))p" "$run/k.tmp"; else tail -n 20 "$run/k.tmp"; fi
+	rm -f "$run/k.tmp"
+}
+code=$(awk '$1 == "EXIT" {print $2}' "$run/ctl" | tail -n 1)
+if [ -n "$code" ]; then
+	echo "KT-EXIT $code"
+	rc=$code
+elif grep -q '^TIMEOUT' "$run/ctl"; then
+	echo "KT-TIMEOUT"
+	rc=124
+elif grep -q 'Kernel panic' "$run/kernel.log" 2>/dev/null && grep -q '^RUN' "$run/ctl"; then
+	echo "KT-PANIC"
+	tailk
+	rc=125
+elif [ -f "$run/killed" ] && grep -q '^RUN' "$run/ctl"; then
+	echo "KT-HANG (guest stopped responding; killed after $(cat "$run/killed")s)"
+	tailk
+	rc=125
+else
+	echo "KT-BOOTFAIL"
+	if [ "$qrc" != 0 ] && [ ! -f "$run/killed" ] && [ -s "$run/qemu.out" ]; then
+		tail -n 5 "$run/qemu.out"
+	fi
+	tailk
+	rc=126
+fi
+echo "KT-LOG $run/kernel.log"
+cleanup
+# Keep the image cache under KT_VM_CACHE_MAX MiB (default 4096), dropping the
+# least recently used images.
+cmax=${KT_VM_CACHE_MAX:-4096}
+isnum "$cmax" && ls -t "$C/img"/*.cpio "$C/img"/*.ext4 2>/dev/null | while IFS= read -r f; do
+	du -k "$f" | awk '{print $1}'
+done | awk -v max="$((cmax * 1024))" '{ s += $1; if (s > max) print NR }' > "$run/drop" 2>/dev/null
+if [ -s "$run/drop" ]; then
+	ls -t "$C/img"/*.cpio "$C/img"/*.ext4 2>/dev/null | awk 'NR == FNR { d[$1]; next } FNR in d' "$run/drop" - | while IFS= read -r f; do rm -f "$f"; done
+fi
+rm -f "$run/drop"
+exit "$rc"
