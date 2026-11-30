@@ -1,0 +1,79 @@
+#!/bin/sh
+# stop-guard: Stop hook. Reads the hook's JSON on stdin. When a subagent
+# started in the background is still running and this stop is not already
+# a stop hook's continuation (stop_hook_active), prints a block decision
+# telling Claude to wait for the agent's report. Otherwise prints nothing.
+# Exit 0 always.
+
+in=$(cat) || exit 0
+# Cheap exits. An unescaped quote can't occur inside a JSON string, so these
+# patterns only match real keys and values.
+case $in in *'"subagent"'*) ;; *) exit 0 ;; esac
+printf '%s' "$in" | grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*true' && exit 0
+
+# Is there an entry {"type":"subagent","status":"running",...} in the
+# top-level background_tasks array? Prints the count of such entries.
+running=$(printf '%s' "$in" | LC_ALL=C awk '
+{ s = NR == 1 ? $0 : s "\n" $0 }
+function ws(i, c) {
+	for (; i <= n; i++) { c = substr(s, i, 1); if (c != " " && c != "\t" && c != "\n" && c != "\r") break }
+	return i
+}
+function strend(i, c) {
+	for (i++; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") i++; else if (c == "\"") return i }
+	return 0
+}
+function valend(i, c, d, j) {
+	c = substr(s, i, 1)
+	if (c == "\"") return strend(i)
+	if (c == "{" || c == "[") {
+		for (d = 0; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (c == "\"") { i = strend(i); if (!i) return 0 }
+			else if (c == "{" || c == "[") d++
+			else if (c == "}" || c == "]") { if (--d == 0) return i }
+		}
+		return 0
+	}
+	for (j = i; j <= n && index(",}] \t\n\r", substr(s, j, 1)) == 0; j++) ;
+	return j > i ? j - 1 : 0
+}
+# member(o, key): value of KEY in the object at o (raw text, strings with
+# their quotes), "" if absent; sets bad on a parse error.
+function member(o, key, i, ke, v, e, r) {
+	r = ""
+	if (substr(s, o, 1) != "{") { bad = 1; return "" }
+	i = ws(o + 1)
+	if (substr(s, i, 1) == "}") return ""
+	for (;;) {
+		if (substr(s, i, 1) != "\"" || !(ke = strend(i))) { bad = 1; return "" }
+		v = substr(s, i + 1, ke - i - 1)
+		i = ws(ke + 1); if (substr(s, i, 1) != ":") { bad = 1; return "" }
+		i = ws(i + 1)
+		if (!(e = valend(i))) { bad = 1; return "" }
+		if (v == key) { r = substr(s, i, e - i + 1); at = i }
+		i = ws(e + 1)
+		if (substr(s, i, 1) == ",") { i = ws(i + 1); continue }
+		if (substr(s, i, 1) == "}") return r
+		bad = 1; return ""
+	}
+}
+END {
+	n = length(s); bad = 0; cnt = 0
+	if (member(ws(1), "background_tasks") == "" || bad) { print 0; exit }
+	i = ws(at)
+	if (substr(s, i, 1) != "[") { print 0; exit }
+	i = ws(i + 1)
+	while (i <= n && substr(s, i, 1) != "]") {
+		if (!(e = valend(i))) break
+		if (substr(s, i, 1) == "{" && member(i, "type") == "\"subagent\"" && member(i, "status") == "\"running\"") cnt++
+		i = ws(e + 1)
+		if (substr(s, i, 1) == ",") i = ws(i + 1)
+	}
+	print cnt + 0
+}')
+case $running in '' | 0 | *[!0-9]*) exit 0 ;; esac
+what="$running subagents you started in the background are"
+[ "$running" = 1 ] && what='A subagent you started in the background is'
+printf '{"decision":"block","reason":"%s still running. Wait for the report: it arrives on its own when the agent finishes. Do not poll with sleep or read the output file, and do not give your final answer before the report is in."}\n' "$what"
+exit 0

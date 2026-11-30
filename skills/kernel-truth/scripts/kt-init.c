@@ -10,6 +10,7 @@
  *   ddirs  NUL-separated paths of the -d dirs; on the data disk each is at the same path
  *   links  "path target" lines: symlinks to make (/bin -> usr/bin and the like)
  *   etc/   files to put in /etc unless the root already has them
+ *   f/     files to copy to / (at the same paths) once file systems are mounted
  * Writes the command's stdout and stderr to the ports kt.out and kt.err
  * (virtio-serial) or to ttyS1 and ttyS2, and status lines to kt.ctl or ttyS3:
  *   START <uptime>, NOTE <text>, ERR <text>, RUN <uptime>,
@@ -203,6 +204,24 @@ static int mnt(const char *src, const char *dst, const char *type, unsigned long
 }
 
 /* /kt/links: "path target" lines; make each symlink unless the path exists. */
+/* 1 if PATH has no entries besides . and .. (or can't be opened) */
+static int dir_empty(const char *path)
+{
+	DIR *d = opendir(path);
+	struct dirent *e;
+	int empty = 1;
+
+	if (!d)
+		return 1;
+	while ((e = readdir(d)))
+		if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+			empty = 0;
+			break;
+		}
+	closedir(d);
+	return empty;
+}
+
 static void make_links(void)
 {
 	size_t len;
@@ -259,6 +278,63 @@ static void seed_etc(void)
 		free(b);
 	}
 	closedir(d);
+}
+
+/* Copy the tree at src to dst (files, directories, symlinks), replacing
+ * files that exist. Errors become notes. */
+static void copy_tree(const char *src, const char *dst)
+{
+	struct stat st;
+
+	if (lstat(src, &st) != 0)
+		return;
+	if (S_ISDIR(st.st_mode)) {
+		DIR *d;
+		struct dirent *e;
+		if (mkdir(dst, st.st_mode & 07777) != 0 && errno != EEXIST) {
+			say("NOTE copy %s: %s", dst, strerror(errno));
+			return;
+		}
+		if (!(d = opendir(src)))
+			return;
+		while ((e = readdir(d))) {
+			char s[4096], t[4096];
+			if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+				continue;
+			if (snprintf(s, sizeof(s), "%s/%s", src, e->d_name) >= (int)sizeof(s) ||
+			    snprintf(t, sizeof(t), "%s/%s", dst, e->d_name) >= (int)sizeof(t))
+				continue;
+			copy_tree(s, t);
+		}
+		closedir(d);
+	} else if (S_ISLNK(st.st_mode)) {
+		char l[4096];
+		ssize_t n = readlink(src, l, sizeof(l) - 1);
+		if (n > 0) {
+			l[n] = 0;
+			unlink(dst);
+			if (symlink(l, dst) != 0)
+				say("NOTE copy %s: %s", dst, strerror(errno));
+		}
+	} else if (S_ISREG(st.st_mode)) {
+		char buf[65536];
+		ssize_t r;
+		int in = open(src, O_RDONLY | O_CLOEXEC), out;
+		if (in < 0)
+			return;
+		unlink(dst);
+		out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 07777);
+		if (out < 0) {
+			say("NOTE copy %s: %s", dst, strerror(errno));
+			close(in);
+			return;
+		}
+		while ((r = read(in, buf, sizeof(buf))) > 0)
+			writeall(out, buf, (size_t)r);
+		fchmod(out, st.st_mode & 07777);
+		close(out);
+		close(in);
+	}
 }
 
 static int finit(int fd)
@@ -598,7 +674,13 @@ int main(void)
 
 	make_links();
 	seed_etc();
-	mnt("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+	/* A -d directory under /tmp is already in the image: don't hide it. */
+	if (dir_empty("/tmp"))
+		mnt("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+	else {
+		mkdir("/tmp", 01777);
+		chmod("/tmp", 01777);
+	}
 	mnt("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
 	mnt("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "gid=5,mode=620,ptmxmode=0666");
 	mnt("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
@@ -648,8 +730,25 @@ int main(void)
 		}
 	}
 
+	/* Files the command names, from the host (kt-vm puts them in /kt/f). */
+	{
+		DIR *d = opendir("/kt/f");
+		struct dirent *e;
+		if (d) {
+			while ((e = readdir(d))) {
+				char s[512], t[512];
+				if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+					continue;
+				snprintf(s, sizeof(s), "/kt/f/%s", e->d_name);
+				snprintf(t, sizeof(t), "/%s", e->d_name);
+				copy_tree(s, t);
+			}
+			closedir(d);
+		}
+	}
+
 	uname(&u);
-	have_mods = !strcmp(cget("mods", "0"), "1");
+	have_mods =!strcmp(cget("mods", "0"), "1");
 	if (have_mods) {
 		char p[512];
 		snprintf(p, sizeof(p), "/lib/modules/%s", u.release);

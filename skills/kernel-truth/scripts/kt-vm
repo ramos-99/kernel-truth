@@ -6,13 +6,19 @@ KT_VM_VERSION=1
 
 usage() {
 	cat <<'EOF'
-usage: kt-vm -k KERNEL [options] -- COMMAND [ARGS...]
+usage: kt-vm -k KERNEL [-k KERNEL...] [options] -- COMMAND [ARGS...]
+       kt-vm du | clean
 Boots KERNEL in QEMU with a root filesystem made from this host's own binaries,
 runs COMMAND as root, powers off. One COMMAND word is run with sh -c, so
   kt-vm -k host -- 'uname -r; id'   works; several words are exec'd as given.
 KERNEL: a kernel dir (vmlinuz, modules/, info), a /lib/modules/RELEASE dir that
   holds vmlinuz (its .ko.zst/.xz/.gz modules are fine), a bzImage file, or
   "host" for /usr/lib/modules/$(uname -r).
+  Several -k run the same COMMAND on each kernel in turn, one VM at a time,
+  with the same options (-t is per kernel). Each run's output starts with
+    KT-KERNEL <release>
+  Exit: 0 if every kernel's command exited 0, else the first non-zero code.
+  A kernel that fails host-side gets "KT-ERROR n" as its status line.
 Options:
   -m MiB     guest memory (default: sized to the image, at most 2048 and half
              of the host's available memory)
@@ -23,13 +29,22 @@ Options:
   -d DIR     copy DIR into the guest at the same path (repeatable); the
              command starts in the first -d DIR, else in /. Libraries that
              executables in DIR need are added. Changes are discarded.
-  -b BIN     add a program (name or path) and the libraries it needs
+  -b BIN     add a program (name or path) and the libraries it needs; it
+             keeps its path and also runs by name (linked from
+             /usr/local/bin, ahead of the guest's own). For python and perl
+             the standard library is added (not site-packages and other
+             add-ons: add those with -d). Shell builtins are skipped.
   -M MOD     load a module (name from the kernel's modules tree, with its
              dependencies, or a .ko path) before the command
   -e VAR=VAL set an environment variable for the command (repeatable)
-  -v         also print notes (failed mounts, image, timings) to stderr
+  -v         also print notes (failed mounts, image, timings, evictions)
   --tcg      don't use KVM
   --keep     keep the run directory (images, logs)
+Absolute paths in COMMAND (words, also inside quotes) of files or directories
+that exist on the host, outside system dirs (/usr, /etc, /proc...) and not
+under -d, are copied in at the same path, with one note on stderr, up to
+KT_VM_AUTO_MAX MiB in all (default 32, 0 = off); larger ones get a hint to
+use -d.
 The guest has sh, coreutils, grep, sed, awk, find, ps, mount, ip, tc,
 modprobe, timeout, strace and more when the host has them; add others with -b
 (bpftool, bpftrace, perf...). modprobe works when the kernel has a modules tree.
@@ -40,8 +55,15 @@ Output: the command's stdout and stderr, then one status line on stdout:
 Exit: the command's status (128+signal if killed), 124 timeout, 125 kernel
 panic or hung guest, 126 boot failure, 2 usage error, 3 host-side failure
 (the last two print "kt-vm: cause" on stderr and no KT- line).
-Env: KT_CACHE (cache root), KT_VM_RAM_MAX (MiB above which files go on a disk
-image instead of the initramfs, default 64), CC (compiler for the init).
+Cache: images (initramfs parts, module disks of about 1.2x the modules tree)
+and the last 30 run dirs. After each run the least recently used ones not in
+use are removed until the cache fits KT_VM_CACHE_MAX. "du" lists the cache
+with sizes, oldest first; "clean" removes all of it that no run is using and
+prints what it removed and the space freed.
+Env: KT_CACHE (cache root; this script uses vm/), KT_VM_CACHE_MAX (cache
+limit, MiB or a number with M or G, default 3G), KT_VM_RAM_MAX (MiB above
+which files go on a disk image instead of the initramfs, default 64), CC
+(compiler for the init).
 Needs: qemu-system-x86_64, cpio, mke2fs (e2fsprogs), ldd, a C compiler with a
 static libc, zstd/xz/gzip for compressed modules. x86_64 guests only.
 EOF
@@ -52,41 +74,200 @@ bad() { printf 'kt-vm: %s\n' "$*" >&2; exit 2; }
 note() { [ "$verbose" = 1 ] && printf 'kt-vm: %s\n' "$*" >&2; return 0; }
 isnum() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
 
-kern='' mem='' cpus=2 tmo=60 kargs='' tcg=0 keep=0 verbose=0
+# ---- cache size ------------------------------------------------------------
+C=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}/vm
+capkb() { # MiB, or NM / NG, as KiB
+	case $1 in *[Gg]) n=${1%?} m=1048576 ;; *[Mm]) n=${1%?} m=1024 ;; *) n=$1 m=1024 ;; esac
+	isnum "$n" || return 1
+	echo $((n * m))
+}
+maxkb=$(capkb "${KT_VM_CACHE_MAX:-3G}") || bad "KT_VM_CACHE_MAX: want MiB or a number with M or G"
+hsz() { LC_ALL=C awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1f GB", k / 1048576; else printf "%d MB", (k + 1023) / 1024 }'; }
+# lease PATH...: mark paths as in use by this run, for other runs' eviction
+# and for kt-kernel, which won't remove a kernel dir a run is using.
+lease() { mkdir -p "$C/use" 2>/dev/null && printf '%s\n' "$@" >> "$C/use/$$"; return 0; }
+# leased: paths in use by running kt-vm commands; drops dead leases.
+leased() {
+	for f in "$C"/use/*; do
+		[ -f "$f" ] || continue
+		p=${f##*/}; p=${p%%.*}
+		isnum "$p" || continue
+		if kill -0 "$p" 2>/dev/null && [ -n "$(find "$f" -mmin -1440 2>/dev/null)" ]; then
+			case $f in */"$p") cat "$f" ;; esac
+		else
+			rm -f "$f"
+		fi
+	done
+}
+# entries: "KB PATH" for each cached image, then each run dir, least
+# recently used first (PATH relative to $C)
+entries() {
+	[ -d "$C" ] || return 0
+	(
+		cd "$C" || exit 0
+		for d in img runs; do
+			set --
+			for e in "$d"/*; do [ -e "$e" ] && set -- "$@" "$e"; done
+			[ $# -gt 0 ] || continue
+			# shellcheck disable=SC2012 # names are made by this script
+			ls -dtr "$@" | while IFS= read -r e; do printf '%s %s\n' "$(du -sk "$e" | cut -f1)" "$e"; done
+		done
+	)
+}
+# inuse LEASES PATH: is the absolute PATH, or something inside it, leased?
+inuse() { awk -v p="$2" '$0 == p || index($0, p "/") == 1 {f = 1} END {exit !f}' "$1"; }
+# evict TARGET_KB: remove least recently used entries not in use until the
+# cache is at most TARGET_KB
+evict() {
+	tot=$(du -sk "$C" 2>/dev/null | cut -f1)
+	[ -n "$tot" ] && [ "$tot" -gt "$1" ] || return 0
+	leased > "$C/.leased.$$"
+	entries | while read -r kb e; do
+		[ "$tot" -le "$1" ] && break
+		inuse "$C/.leased.$$" "$C/$e" && continue
+		rm -rf "${C:?}/$e"
+		tot=$((tot - kb))
+		case $e in img/*) note "cache limit $(hsz "$maxkb"): removed $e ($(hsz "$kb"))" ;; esac
+	done
+	rm -f "$C/.leased.$$"
+}
+
+cmd_cache() { # clean | du
+	[ $# -eq 1 ] || bad "$1 takes no arguments"
+	[ -d "$C" ] || { echo "nothing cached in $C (limit $(hsz "$maxkb"))"; exit 0; }
+	C=$(cd "$C" && pwd -P)
+	leased > "$C/.leased.$$"
+	fr=0 nr=0 rkb=0 kr=0
+	entries > "$C/.entries.$$"
+	while read -r kb e; do
+		u=
+		inuse "$C/.leased.$$" "$C/$e" && u=1
+		if [ "$1" = du ]; then
+			case $e in
+			runs/*) nr=$((nr + 1)); rkb=$((rkb + kb)) ;;
+			*) # shellcheck disable=SC2012
+				printf '%8s  %s  %s%s\n' "$(hsz "$kb")" "$(LC_ALL=C ls -ld "$C/$e" | awk '{print $6, $7, $8}')" "$e" "${u:+ (in use)}" ;;
+			esac
+		elif [ -n "$u" ]; then
+			echo "kept $e (in use)"
+		else
+			rm -rf "${C:?}/$e"
+			fr=$((fr + kb))
+			case $e in runs/*) nr=$((nr + 1)); rkb=$((rkb + kb)) ;; *) kr=$((kr + 1)); echo "removed $e ($(hsz "$kb"))" ;; esac
+		fi
+	done < "$C/.entries.$$"
+	rm -f "$C/.leased.$$" "$C/.entries.$$"
+	tot=$(du -sk "$C" | cut -f1)
+	if [ "$1" = du ]; then
+		[ "$nr" -gt 0 ] && printf '%8s  %s\n' "$(hsz "$rkb")" "runs/ ($nr run dirs with kernel logs)"
+		echo "total $(hsz "$tot") (limit $(hsz "$maxkb"), oldest first): $C"
+	else
+		[ "$nr" -gt 0 ] && echo "removed $nr run dirs ($(hsz "$rkb"))"
+		echo "freed $(hsz "$fr"); cache now $(hsz "$tot") (limit $(hsz "$maxkb")): $C"
+	fi
+	exit 0
+}
+case ${1:-} in clean | du) cmd_cache "$@" ;; esac
+
+# krel KERNEL: its release, from info, the bzImage header, or the name
+krel() {
+	case $1 in host) uname -r; return ;; esac
+	f=$1
+	if [ -d "$1" ]; then
+		r=$(sed -n 's/^release=//p' "$1/info" 2>/dev/null | head -n 1)
+		[ -n "$r" ] && { echo "$r"; return; }
+		f=$1/vmlinuz
+	fi
+	o=$(od -An -tu2 -j 526 -N 2 "$f" 2>/dev/null | tr -d ' ')
+	r=
+	isnum "$o" && [ "$o" -gt 0 ] && r=$(dd if="$f" bs=$((o + 512)) skip=1 count=1 2>/dev/null | tr '\0' '\n' | head -n 1 | awk '{print $1}')
+	echo "${r:-$1}"
+}
+
+kerns='' mem='' cpus=2 tmo=60 kargs='' tcg=0 keep=0 verbose=0
 dirs='' bins='' mods='' envs=''
 nl='
 '
-while [ $# -gt 0 ]; do
-	case $1 in
-	-h | --help) usage; exit 0 ;;
-	-k | -m | -c | -t | -a | -d | -b | -M | -e)
-		[ $# -ge 2 ] || bad "$1 needs a value"
+# parse ARGS: options into variables; nopt = how many args they took
+parse() {
+	n0=$#
+	while [ $# -gt 0 ]; do
 		case $1 in
-		-k) kern=$2 ;;
-		-m) isnum "$2" || bad "-m needs a number of MiB"; mem=$2 ;;
-		-c) isnum "$2" && [ "$2" -gt 0 ] || bad "-c needs a CPU count"; cpus=$2 ;;
-		-t) isnum "$2" && [ "$2" -gt 0 ] || bad "-t needs seconds > 0"; tmo=$2 ;;
-		-a) kargs="$kargs $2" ;;
-		-d) [ -d "$2" ] || bad "-d $2: not a directory"
-			d=$(cd "$2" && pwd) || bad "-d $2: can't enter"
-			[ "$d" != / ] || bad "-d /: copy something smaller"
-			case $d in *"$nl"*) bad "-d: newline in path" ;; esac
-			dirs="$dirs$d$nl" ;;
-		-b) bins="$bins$2$nl" ;;
-		-M) mods="$mods$2$nl" ;;
-		-e) case $2 in [A-Za-z_]*=*) envs="$envs$2$nl" ;; *) bad "-e needs VAR=VAL" ;; esac ;;
+		-h | --help) usage; exit 0 ;;
+		-k | -m | -c | -t | -a | -d | -b | -M | -e)
+			[ $# -ge 2 ] || bad "$1 needs a value"
+			case $1 in
+			-k) case $2 in '' | *"$nl"*) bad "-k: empty or newline in name" ;; esac
+				kerns="$kerns$2$nl" ;;
+			-m) isnum "$2" || bad "-m needs a number of MiB"; mem=$2 ;;
+			-c) isnum "$2" && [ "$2" -gt 0 ] || bad "-c needs a CPU count"; cpus=$2 ;;
+			-t) isnum "$2" && [ "$2" -gt 0 ] || bad "-t needs seconds > 0"; tmo=$2 ;;
+			-a) kargs="$kargs $2" ;;
+			-d) [ -d "$2" ] || bad "-d $2: not a directory"
+				d=$(cd "$2" && pwd) || bad "-d $2: can't enter"
+				[ "$d" != / ] || bad "-d /: copy something smaller"
+				case $d in *"$nl"*) bad "-d: newline in path" ;; esac
+				dirs="$dirs$d$nl" ;;
+			-b) bins="$bins$2$nl" ;;
+			-M) mods="$mods$2$nl" ;;
+			-e) case $2 in [A-Za-z_]*=*) envs="$envs$2$nl" ;; *) bad "-e needs VAR=VAL" ;; esac ;;
+			esac
+			shift 2 ;;
+		-v) verbose=1; shift ;;
+		--tcg) tcg=1; shift ;;
+		--keep) keep=1; shift ;;
+		--) shift; break ;;
+		-*) bad "unknown option $1 (see -h)" ;;
+		*) break ;;
 		esac
-		shift 2 ;;
-	-v) verbose=1; shift ;;
-	--tcg) tcg=1; shift ;;
-	--keep) keep=1; shift ;;
-	--) shift; break ;;
-	-*) bad "unknown option $1 (see -h)" ;;
-	*) break ;;
-	esac
-done
-[ -n "$kern" ] || bad "no kernel: -k DIR|VMLINUZ|host (see -h)"
-[ $# -gt 0 ] || bad "no command (see -h)"
+	done
+	nopt=$((n0 - $#))
+	[ $# -gt 0 ] || bad "no command (see -h)"
+}
+parse "$@"
+[ -n "$kerns" ] || bad "no kernel: -k DIR|VMLINUZ|host (see -h)"
+nk=$(printf '%s' "$kerns" | awk 'END {print NR}')
+src=$0
+case $src in */*) ;; *) src=$(command -v "$0") ;; esac
+
+# Several -k: run this script once per kernel, one VM at a time.
+if [ "$nk" -gt 1 ] && [ -z "${_KT_VM_KERNEL:-}" ]; then
+	mkdir -p "$C/use" || die "can't create $C"
+	C=$(cd "$C" && pwd -P)
+	oifs=$IFS; IFS=$nl; set -f
+	for k in $kerns; do
+		if [ "$k" = host ]; then
+			[ -f "/usr/lib/modules/$(uname -r)/vmlinuz" ] || [ -f "/lib/modules/$(uname -r)/vmlinuz" ] ||
+				die "no vmlinuz in /usr/lib/modules/$(uname -r)"
+		else
+			[ -e "$k" ] || die "$k: no such kernel"
+			[ -d "$k" ] && lease "$(cd "$k" && pwd -P)"
+			[ -f "$k" ] && lease "$(cd "$(dirname "$k")" && pwd -P)"
+		fi
+	done
+	cpid='' rc=0 o=$C/use/$$.out
+	trap '[ -n "$cpid" ] && kill "$cpid" 2>/dev/null && wait "$cpid"; rm -f "$C/use/$$" "$o"; exit 130' INT TERM HUP
+	for k in $kerns; do
+		IFS=$oifs
+		printf 'KT-KERNEL %s\n' "$(krel "$k")"
+		_KT_VM_KERNEL=$k sh "$src" "$@" > "$o" &
+		cpid=$!
+		wait "$cpid"
+		crc=$?
+		cpid=
+		cat "$o"
+		# keep each kernel's KT-LOG while the next ones run
+		l=$(sed -n 's/^KT-LOG //p' "$o" | tail -n 1)
+		[ -n "$l" ] && lease "${l%/*}"
+		grep -Eq '^KT-(EXIT|TIMEOUT|PANIC|HANG|BOOTFAIL)' "$o" || echo "KT-ERROR $crc"
+		[ "$rc" = 0 ] && rc=$crc
+	done
+	set +f
+	rm -f "$C/use/$$" "$o"
+	exit "$rc"
+fi
+kern=${_KT_VM_KERNEL:-$(printf '%s' "$kerns" | sed -n 1p)}
+shift "$nopt"
 
 for t in qemu-system-x86_64 cpio mke2fs ldd awk; do
 	command -v "$t" >/dev/null 2>&1 || die "$t not found"
@@ -118,9 +299,13 @@ elif [ -d "$kdir/modules" ]; then
 fi
 
 # ---- cache and run dir -----------------------------------------------------
-C=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}/vm
-mkdir -p "$C/img" "$C/runs" "$C/init" "$C/base" || die "can't create $C"
+mkdir -p "$C/img" "$C/runs" "$C/init" "$C/base" "$C/use" || die "can't create $C"
+C=$(cd "$C" && pwd -P)
+lease "$(cd "$kdir" && pwd -P)"
+# a kt-kernel dir: record the use, for its cache's least-recently-used order
+[ -f "$kdir/info" ] && [ -w "$kdir/info" ] && touch "$kdir/info"
 run=$(mktemp -d "$C/runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || die "mktemp failed"
+lease "$run"
 qpid='' wpid=''
 cleanup() {
 	[ -n "$wpid" ] && kill "$wpid" 2>/dev/null
@@ -130,19 +315,22 @@ cleanup() {
 			"$run"/out.? "$run"/err.? "$run"/*.list "$run/extra.in" "$run/mp" "$run/mods.all"
 	fi
 }
-trap 'cleanup; exit 130' INT TERM HUP
+trap 'cleanup; rm -f "$C/use/$$"; exit 130' INT TERM HUP
 ramax=${KT_VM_RAM_MAX:-64}
 isnum "$ramax" || bad "KT_VM_RAM_MAX must be MiB"
 
-# Keep the 30 newest runs.
-ls -dt "$C/runs"/*/ 2>/dev/null | awk 'NR > 30' | while IFS= read -r o; do rm -rf "$o"; done
+# Keep the 30 newest runs (not counting runs in progress).
+leased > "$run/leased.tmp"
+# shellcheck disable=SC2012
+ls -dt "$C/runs"/*/ 2>/dev/null | sed 's|/$||' | while IFS= read -r o; do
+	inuse "$run/leased.tmp" "$o" || echo "$o"
+done | awk 'NR > 30' | while IFS= read -r o; do rm -rf "$o"; done
+rm -f "$run/leased.tmp"
 
 # Atomic put: put_file TMP FINAL
 put_file() { mv -f "$1" "$2"; }
 
 # ---- init ------------------------------------------------------------------
-src=$0
-case $src in */*) ;; *) src=$(command -v "$0") ;; esac
 initc=${src%/*}/kt-init.c
 [ -f "$initc" ] || die "kt-init.c not found next to $src"
 ikey=$(cksum < "$initc" | awk '{print $1 "-" $2}')
@@ -176,6 +364,7 @@ canon() {
 }
 # Interpreters of scripts and shared libraries of ELF files (paths on stdin).
 deps() {
+	# shellcheck disable=SC2016 # awk program
 	tr '\n' '\0' | xargs -0 awk 'FNR == 1 { if (/^#!/) { sub(/^#! */, ""); print $1; if ($1 ~ /\/env$/ && $2 != "") print "ENV " $2 } nextfile }' 2>/dev/null |
 		while read -r a b; do
 			if [ "$a" = ENV ]; then
@@ -221,27 +410,129 @@ fi
 modprobe=
 case $tpaths in *"/modprobe$nl"*) modprobe=$(printf '%s' "$tpaths" | grep '/modprobe$' | canon) ;; esac
 
-# Extra: -b programs, and libraries for executables in -d dirs.
+# Extra: -b programs, files the command names, interpreters' standard
+# libraries, and libraries for executables in -d dirs.
+gpath=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# inpath NAME: first executable NAME in the host's PATH
+inpath() {
+	oifs=$IFS; IFS=:
+	for d in $PATH; do
+		[ -n "$d" ] && [ -f "$d/$1" ] && [ -x "$d/$1" ] && { IFS=$oifs; echo "$d/$1"; return 0; }
+	done
+	IFS=$oifs
+	return 1
+}
+# resolve PATH: follow symlinks to the file itself
+resolve() {
+	f=$1 i=0
+	while [ -h "$f" ] && [ "$i" -lt 20 ]; do
+		# shellcheck disable=SC2012
+		t=$(ls -ld "$f" | sed 's/.* -> //')
+		case $t in /*) f=$t ;; *) f=${f%/*}/$t ;; esac
+		i=$((i + 1))
+	done
+	echo "$f"
+}
 : > "$run/extra.in"
+: > "$run/bins"
+: > "$run/blinks"
 if [ -n "$bins" ]; then
 	printf '%s' "$bins" | while IFS= read -r b; do
 		case $b in
 		*/*) [ -f "$b" ] || { echo "-b $b: no such file" > "$run/err"; break; }
 			case $b in /*) p=$b ;; *) p=$(cd "${b%/*}" && pwd)/${b##*/} ;; esac ;;
-		*) p=$(command -v "$b" 2>/dev/null)
-			case $p in /*) ;; *) echo "-b $b: not found in PATH" > "$run/err"; break ;; esac ;;
+		*) if ! p=$(inpath "$b"); then
+				case $(command -v "$b" 2>/dev/null) in
+				'' | /*) echo "-b $b: not found in PATH" > "$run/err"; break ;;
+				*) echo "kt-vm: -b $b: a shell builtin, skipped" >&2; continue ;;
+				esac
+			fi ;;
 		esac
-		echo "$p"
-	done >> "$run/extra.in"
+		echo "$p" >> "$run/bins"
+		# Runnable by name: link it from /usr/local/bin unless its directory
+		# is on the guest's PATH.
+		case :$gpath: in *:"${p%/*}":*) continue ;; esac
+		n=${p##*/}
+		case $n in *' '*) continue ;; esac
+		if awk -v l="/usr/local/bin/$n" '$1 == l {f = 1} END {exit !f}' "$run/blinks"; then
+			echo "kt-vm: -b $b: another -b is already named $n; run this one by its path" >&2; continue
+		fi
+		echo "/usr/local/bin/$n $p" >> "$run/blinks"
+		for d in /usr/local/sbin /usr/sbin /usr/bin /sbin /bin; do
+			if [ -x "$d/$n" ] && grep -qxF "$d/$n" "$blist"; then
+				echo "kt-vm: -b $b: \"$n\" in the guest runs it, ahead of $d/$n" >&2; break
+			fi
+		done
+	done
 	[ -f "$run/err" ] && bad "$(cat "$run/err")"
+	cat "$run/bins" >> "$run/extra.in"
 fi
+
+# Absolute paths in COMMAND that exist on the host and aren't in the image:
+# copy them in (to /kt/f, which the init copies to /), if small.
+automax=${KT_VM_AUTO_MAX:-32}
+isnum "$automax" || bad "KT_VM_AUTO_MAX must be MiB"
+: > "$run/auto.list"
+autokb=0
+if [ "$automax" -gt 0 ]; then
+	# Words of the command, split at blanks, quotes and shell operators; keep
+	# plain absolute paths (no globs, variables or escapes).
+	printf '%s\n' "$@" | awk '{
+		gsub(/[;|&()<>`=,:'\''"]/, " ")
+		for (i = 1; i <= NF; i++) {
+			w = $i
+			if (w !~ /^\/[A-Za-z0-9._+@%\/-]+$/) continue
+			sub(/\/+$/, "", w)
+			if (w != "" && !(w in s)) { s[w]; print w }
+		}
+	}' > "$run/words"
+	while IFS= read -r w; do
+		# not system paths: the guest has its own
+		case $w in
+		/var/tmp/*) ;;
+		/proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /run | /run/* | /usr | /usr/* | \
+			/bin | /bin/* | /sbin | /sbin/* | /lib | /lib/* | /lib32* | /lib64* | /libx32* | \
+			/etc | /etc/* | /boot | /boot/* | /var | /var/*) continue ;;
+		esac
+		[ -f "$w" ] || [ -d "$w" ] || continue
+		# directories: not top-level ones, and not $HOME
+		if [ -d "$w" ]; then
+			case $w in /*/*) ;; *) continue ;; esac
+			[ "$w" = "${HOME%/}" ] && continue
+		fi
+		# already in the image: under a -d dir, or a -b file
+		printf '%s' "$dirs" | awk -v w="$w" '$0 != "" && (w == $0 || index(w, $0 "/") == 1) {f = 1} END {exit !f}' && continue
+		grep -qxF "$w" "$run/bins" && continue
+		grep -qxF "$w" "$run/auto.list" && continue
+		if [ -d "$w" ]; then kb=$(du -skL "$w" 2>/dev/null | cut -f1); else kb=$(($(wc -c < "$w") / 1024)); fi
+		isnum "$kb" || continue
+		if [ $((autokb + kb)) -gt $((automax * 1024)) ]; then
+			if [ -d "$w" ]; then h="-d $w"; else h="-d ${w%/*}"; fi
+			echo "kt-vm: $w is in the command but not in the guest ($(hsz "$kb"), over KT_VM_AUTO_MAX $automax MB in all); add it with $h" >&2
+			continue
+		fi
+		autokb=$((autokb + kb))
+		echo "$w" >> "$run/auto.list"
+	done < "$run/words"
+	# drop paths inside another one
+	awk '{ print length($0) "\t" $0 }' "$run/auto.list" | sort -n | cut -f2- |
+		awk '{ for (p in k) if (index($0, p "/") == 1) next; k[$0]; print }' > "$run/auto.tmp"
+	mv "$run/auto.tmp" "$run/auto.list"
+	if [ -s "$run/auto.list" ]; then
+		echo "kt-vm: copied into the guest (named in the command, not under -d): $(tr '\n' ' ' < "$run/auto.list" | sed 's/ $//')" >&2
+		# their scripts' interpreters, and their programs' libraries
+		tr '\n' '\0' < "$run/auto.list" | xargs -0 sh -c 'find "$@" -type f' sh > "$run/auto.files"
+		deps < "$run/auto.files" >> "$run/extra.in"
+		libs < "$run/auto.files" >> "$run/extra.in"
+	fi
+fi
+
 if [ -n "$dirs" ]; then
 	printf '%s' "$dirs" | while IFS= read -r d; do
 		find "$d" -name .git -prune -o -type f \( -perm -u+x -o -name '*.so' -o -name '*.so.*' \) -print
 	done | libs | awk -v dl="$dirs" 'BEGIN { n = split(dl, d, "\n") }
 		{ for (i = 1; i <= n; i++) if (d[i] != "" && index($0, d[i] "/") == 1) next; print }' >> "$run/extra.in"
 fi
-[ -s "$run/missing" ] && sort -u "$run/missing" | sed 's/^/kt-vm: library not found: /' >&2
 xlist=$run/extra.list
 if [ -s "$run/extra.in" ]; then
 	closure < "$run/extra.in" | sort -u | awk 'NR == FNR { b[$0]; next } !($0 in b)' "$blist" - > "$xlist"
@@ -253,6 +544,64 @@ if [ -s "$run/extra.in" ]; then
 	rm -f "$run/given.tmp"
 else
 	: > "$xlist"
+fi
+
+# Interpreters (python, perl) in the image: add their standard library,
+# without add-on packages (site-packages, dist-packages, site_perl,
+# vendor_perl), tests, docs and headers. Their compiled modules' libraries
+# are added too; a missing one is only a note.
+stdlib() { # INTERPRETER -> library dirs, one per line
+	n=${1##*/} r=$(resolve "$1")
+	rn=${r##*/}
+	for pre in "${1%/*/*}" "${r%/*/*}"; do
+		case $n in
+		python | python[0-9]*)
+			v=
+			for x in "$n" "$rn"; do
+				case $x in python[0-9].[0-9]* | python[0-9]) v=${x#python} ;; esac
+			done
+			for d in "$pre"/lib/python* "$pre"/lib64/python*; do
+				[ -f "$d/os.py" ] || [ -f "$d/os.pyc" ] || continue
+				case $v in ?.*) [ "${d##*/}" = "python$v" ] || continue ;; esac
+				(cd "$d" && pwd -P)
+			done ;;
+		perl | perl5*)
+			for d in "$pre"/lib/perl5 "$pre"/lib64/perl5 "$pre"/share/perl5 "$pre"/share/perl \
+				"$pre"/lib/*-linux-gnu*/perl-base "$pre"/lib/*-linux-gnu*/perl "$pre"/lib/perl; do
+				[ -d "$d" ] && (cd "$d" && pwd -P)
+			done ;;
+		esac
+	done | awk '!s[$0]++'
+}
+: > "$run/interp"
+cat "$blist" "$xlist" | while IFS= read -r p; do
+	case ${p##*/} in python | python[0-9] | python[0-9].[0-9]* | perl | perl5*) ;; *) continue ;; esac
+	case ${p##*/} in *-config | *.so* | *.py | *.pl | *.pm) continue ;; esac
+	[ -x "$p" ] || continue
+	stdlib "$p" | while IFS= read -r d; do echo "$p $d"; done
+done > "$run/interp"
+if [ -s "$run/interp" ]; then
+	cut -d' ' -f2- "$run/interp" | awk '!s[$0]++' | while IFS= read -r d; do
+		find "$d" \( -name site-packages -o -name dist-packages -o -name site_perl -o -name vendor_perl \
+			-o -name test -o -name tests -o -name idle_test -o -name 'config-[0-9]*' -o -name ensurepip \
+			-o -name idlelib -o -name turtledemo -o -name tkinter -o -name '_tkinter*' -o -name pod \) -prune -o \
+			! -type d ! -name '*.opt-[12].pyc' ! -name '*.pod' ! -name '*.h' -print
+	done | canon > "$run/stdlib.list"
+	grep '\.so$\|\.so\.' "$run/stdlib.list" | libs | canon > "$run/stdlib.libs"
+	cat "$run/stdlib.list" "$run/stdlib.libs" | sort -u | awk 'NR == FNR { b[$0]; next } !($0 in b)' "$blist" - |
+		awk 'NR == FNR { b[$0]; next } !($0 in b)' "$xlist" - > "$run/stdlib.add"
+	cat "$run/stdlib.add" >> "$xlist"
+	awk '{ k = split($1, a, "/"); n = a[k]; if (!(n in s)) o = o (o == "" ? "" : "; ") n ": " $2; else o = o ", " $2; s[n] } END { print o }' "$run/interp" |
+		sed 's/^/kt-vm: added the standard library of /; s/$/ (no add-on packages: add those with -d)/' >&2
+fi
+# Missing libraries: an error for programs; a note for shared objects
+# (extension modules and plugins, often optional).
+if [ -s "$run/missing" ]; then
+	sort -u "$run/missing" > "$run/missing.txt"
+	grep -v '(needed by .*\.so[.)]' "$run/missing.txt" | sed 's/^/kt-vm: library not found: /' >&2
+	nm=$(grep '(needed by .*\.so[.)]' "$run/missing.txt" | sed 's/.*(needed by //' | sort -u | wc -l | awk '{print $1}')
+	[ "$nm" -gt 0 ] && echo "kt-vm: note: $nm shared objects (optional modules?) need libraries the host lacks, e.g. $(grep '(needed by .*\.so[.)]' "$run/missing.txt" | head -n 1); list: $run/missing.txt" >&2
+	rm -f "$run/missing"
 fi
 
 bsum=$(tr '\n' '\0' < "$blist" | xargs -0 cksum 2>/dev/null | cksum | awk '{print $1 "-" $2}')
@@ -281,9 +630,30 @@ if [ "$syskb" -gt "$limkb" ]; then
 elif [ $((syskb + dkb)) -gt "$limkb" ]; then
 	data=1
 fi
+# Disks need virtio_blk and ext4, built in or in the modules tree. If the
+# kernel lacks them (a kernel dir got with --no-modules, where they are
+# modules), put everything in the initramfs instead, if it fits.
+if [ "$mode" = disk ] || [ "$data" = 1 ]; then
+	miss=
+	if [ -f "$kdir/config" ]; then
+		for o in VIRTIO_BLK:virtio_blk EXT4_FS:ext4; do
+			grep -q "^CONFIG_${o%%:*}=y" "$kdir/config" && continue
+			if grep -q "^CONFIG_${o%%:*}=m" "$kdir/config" && [ -n "$tree" ] &&
+				grep -q "/${o#*:}\.ko[.a-z0-9]*:" "$tree/modules.dep"; then continue; fi
+			miss="$miss ${o#*:}"
+		done
+	fi
+	if [ -n "$miss" ]; then
+		[ $((syskb + dkb)) -le 786432 ] ||
+			die "this kernel can't use disks (no${miss} module: no modules tree) and the files are too large for the initramfs ($(hsz $((syskb + dkb)))); get the kernel with its modules"
+		echo "kt-vm: this kernel has no${miss} (built in or in a modules tree), so all files go in the initramfs ($(hsz $((syskb + dkb))))" >&2
+		mode=ram data=0
+	fi
+fi
 touch_cache() { touch "$@" 2>/dev/null; }
 if [ "$mode" = ram ]; then
 	bcpio=$C/img/base-$bsum.cpio
+	lease "$bcpio" "$bcpio.$$.tmp"
 	if [ ! -f "$bcpio" ]; then
 		mkcpio < "$blist" > "$bcpio.$$.tmp" || die "cpio of base files failed"
 		put_file "$bcpio.$$.tmp" "$bcpio"
@@ -292,6 +662,7 @@ if [ "$mode" = ram ]; then
 	xcpio=
 	if [ "$xsum" != none ]; then
 		xcpio=$C/img/extra-$xsum.cpio
+		lease "$xcpio" "$xcpio.$$.tmp"
 		if [ ! -f "$xcpio" ]; then
 			mkcpio < "$xlist" > "$xcpio.$$.tmp" || die "cpio of -b files failed"
 			put_file "$xcpio.$$.tmp" "$xcpio"
@@ -300,6 +671,7 @@ if [ "$mode" = ram ]; then
 	fi
 else
 	sysimg=$C/img/sys-$bsum-$xsum.ext4
+	lease "$sysimg" "$sysimg.$$.tmp"
 	if [ ! -f "$sysimg" ]; then
 		cat "$blist" "$xlist" | sort -u > "$run/sys.list"
 		mkcpio < "$run/sys.list" > "$run/sys.cpio.tmp" || die "cpio of system files failed"
@@ -331,6 +703,7 @@ modimg=
 if [ -n "$tree" ]; then
 	mkey=$( { echo "$tree"; (cd "$tree" && find . \( -path ./build -o -path ./source \) -prune -o -type f -exec ls -ln {} +); } | cksum | awk '{print $1 "-" $2}')
 	modimg=$C/img/mods-$mkey.ext4
+	lease "$modimg" "$modimg.$$.tmp"
 	if [ ! -f "$modimg" ] || [ -n "$(find "$tree" \( -path "$tree/build" -o -path "$tree/source" \) -prune -o -newer "$modimg" -print 2>/dev/null | head -n 1)" ]; then
 		(cd "$tree" && find . \( -path ./build -o -path ./source \) -prune -o -print | cpio -o -H newc -R 0:0 --quiet) > "$run/mods.cpio.tmp" ||
 			die "cpio of $tree failed"
@@ -429,6 +802,7 @@ if [ $# -eq 1 ]; then printf '%s\0' /bin/sh -c "$1"; else printf '%s\0' "$@"; fi
 [ -n "$dirs" ] && printf '%s' "$dirs" | tr '\n' '\0' > "$I/kt/ddirs"
 for l in /bin /sbin /lib /lib32 /lib64 /libx32 /usr/sbin /usr/lib64 /usr/lib32; do
 	[ -h "$l" ] || continue
+	# shellcheck disable=SC2012
 	t=$(ls -ld "$l" | sed 's/.* -> //')
 	case $t in /*)
 		up=$(printf '%s' "${l%/*}" | sed 's|/[^/]*|../|g')
@@ -437,6 +811,17 @@ for l in /bin /sbin /lib /lib32 /lib64 /libx32 /usr/sbin /usr/lib64 /usr/lib32; 
 	echo "$l $t"
 done > "$I/kt/links"
 printf "/etc/mtab ../proc/self/mounts\n/var/run ../run\n/var/lock ../run/lock\n" >> "$I/kt/links"
+cat "$run/blinks" >> "$I/kt/links"
+# Files the command names: the init copies /kt/f to / once the guest's
+# file systems are mounted.
+while IFS= read -r w; do
+	if [ -d "$w" ]; then
+		mkdir -p "$I/kt/f$w" && cp -RL "$w/." "$I/kt/f$w" 2>>"$run/cp.log"
+	else
+		mkdir -p "$I/kt/f${w%/*}" && cp -L "$w" "$I/kt/f$w" 2>>"$run/cp.log"
+	fi ||
+		echo "kt-vm: can't copy $w into the guest: $(tail -n 1 "$run/cp.log")" >&2
+done < "$run/auto.list"
 printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n' > "$I/kt/etc/passwd"
 printf 'root:x:0:\ntty:x:5:\nnobody:x:65534:\n' > "$I/kt/etc/group"
 printf '127.0.0.1 localhost kt-vm\n::1 localhost\n' > "$I/kt/etc/hosts"
@@ -474,6 +859,7 @@ else
 	bootmax=300
 fi
 
+# shellcheck disable=SC2086 # $accel is several words
 set -- -nodefaults -no-user-config -no-reboot -display none $accel -m "$mem" -smp "$cpus" \
 	-kernel "$vmlinuz" -initrd "$run/initrd" \
 	-append "console=ttyS0 panic=-1 8250.nr_uarts=4 $kargs" \
@@ -584,14 +970,9 @@ else
 fi
 echo "KT-LOG $run/kernel.log"
 cleanup
-# Keep the image cache under KT_VM_CACHE_MAX MiB (default 4096), dropping the
-# least recently used images.
-cmax=${KT_VM_CACHE_MAX:-4096}
-isnum "$cmax" && ls -t "$C/img"/*.cpio "$C/img"/*.ext4 2>/dev/null | while IFS= read -r f; do
-	du -k "$f" | awk '{print $1}'
-done | awk -v max="$((cmax * 1024))" '{ s += $1; if (s > max) print NR }' > "$run/drop" 2>/dev/null
-if [ -s "$run/drop" ]; then
-	ls -t "$C/img"/*.cpio "$C/img"/*.ext4 2>/dev/null | awk 'NR == FNR { d[$1]; next } FNR in d' "$run/drop" - | while IFS= read -r f; do rm -f "$f"; done
-fi
-rm -f "$run/drop"
+# Keep the cache under KT_VM_CACHE_MAX, dropping the least recently used
+# images and runs; this run's dir stays (it holds KT-LOG).
+printf '%s\n' "$run" > "$C/use/$$"
+evict "$maxkb"
+rm -f "$C/use/$$"
 exit "$rc"

@@ -1,0 +1,80 @@
+#!/bin/sh
+# agent-foreground: PreToolUse hook for the Agent tool. Reads the hook's JSON
+# on stdin and prints a decision that allows the call with the same
+# tool_input, except that "run_in_background" is false (set or added), so
+# the agent's report comes back as the tool result.
+# Uses jq when it is installed, else awk. Prints nothing (no decision) when
+# the input isn't a tool call with an object tool_input, or doesn't parse.
+# Exit 0 always.
+
+if command -v jq >/dev/null 2>&1 && [ -z "${KT_HOOK_NO_JQ:-}" ]; then
+	jq -c 'select((.tool_input | type) == "object") |
+		{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "allow",
+		 updatedInput: (.tool_input + {run_in_background: false})}}' 2>/dev/null
+	exit 0
+fi
+
+# awk: find the top-level "tool_input" object as text, set or add its
+# top-level "run_in_background" member, and copy every other byte as it was.
+LC_ALL=C exec awk '
+{ s = NR == 1 ? $0 : s "\n" $0 }
+function ws(i, c) {
+	for (; i <= n; i++) { c = substr(s, i, 1); if (c != " " && c != "\t" && c != "\n" && c != "\r") break }
+	return i
+}
+function strend(i, c) { # i at an opening quote -> index of the closing one, 0 if none
+	for (i++; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") i++; else if (c == "\"") return i }
+	return 0
+}
+function valend(i, c, d, j) { # i at a value -> index of its last byte, 0 on error
+	c = substr(s, i, 1)
+	if (c == "\"") return strend(i)
+	if (c == "{" || c == "[") {
+		for (d = 0; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (c == "\"") { i = strend(i); if (!i) return 0 }
+			else if (c == "{" || c == "[") d++
+			else if (c == "}" || c == "]") { if (--d == 0) return i }
+		}
+		return 0
+	}
+	for (j = i; j <= n && index(",}] \t\n\r", substr(s, j, 1)) == 0; j++) ;
+	return j > i ? j - 1 : 0
+}
+# members(o, p): object at index o -> nk[p] members with key k[p,m] (raw
+# text between the quotes), value at vs[p,m]..ve[p,m]; end[p] is the index
+# of its closing brace. Returns 0 if it does not parse.
+function members(o, p, i, ke, m) {
+	if (substr(s, o, 1) != "{") return 0
+	nk[p] = 0; i = ws(o + 1)
+	if (substr(s, i, 1) == "}") { end[p] = i; return 1 }
+	for (;;) {
+		if (substr(s, i, 1) != "\"" || !(ke = strend(i))) return 0
+		m = ++nk[p]; k[p, m] = substr(s, i + 1, ke - i - 1)
+		i = ws(ke + 1); if (substr(s, i, 1) != ":") return 0
+		i = ws(i + 1); vs[p, m] = i
+		if (!(ve[p, m] = valend(i))) return 0
+		i = ws(ve[p, m] + 1)
+		if (substr(s, i, 1) == ",") { i = ws(i + 1); continue }
+		if (substr(s, i, 1) == "}") { end[p] = i; return 1 }
+		return 0
+	}
+}
+END {
+	n = length(s)
+	if (!members(ws(1), "top")) exit 0
+	t = 0
+	for (m = 1; m <= nk["top"]; m++) if (k["top", m] == "tool_input") t = m
+	if (!t || !members(vs["top", t], "ti")) exit 0
+	o = vs["top", t]; out = ""; at = o; found = 0
+	for (m = 1; m <= nk["ti"]; m++) {
+		if (k["ti", m] != "run_in_background") continue
+		out = out substr(s, at, vs["ti", m] - at) "false"; at = ve["ti", m] + 1; found = 1
+	}
+	out = out substr(s, at, end["ti"] - at + 1)
+	if (!found) {
+		if (nk["ti"] == 0) out = "{\"run_in_background\":false}"
+		else out = "{\"run_in_background\":false," substr(out, 2)
+	}
+	printf "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":%s}}\n", out
+}'

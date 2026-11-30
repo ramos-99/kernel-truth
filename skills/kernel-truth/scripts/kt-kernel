@@ -11,8 +11,14 @@ usage() {
 usage: kt-kernel get SPEC [-o DIR] [--need ITEM,...] [--no-modules] [--refresh] [--plan]
        kt-kernel list SOURCE [FILTER]
        kt-kernel info DIR
+       kt-kernel du
+       kt-kernel clean [--packages] [SPEC|DIR...]
 
-get    fetch SPEC into DIR (default: cache/dirs/<spec>); last stdout line is DIR.
+get    fetch SPEC into DIR; last stdout line is DIR. The default DIR is
+       cache/dirs/SOURCE_VERSION, named after the resolved package, so
+       spellings that resolve to one package share it (arch:7.2 and
+       arch:7.2.9 while 7.2.9 is the newest 7.2). Before a download, one line
+       on stderr gives the download size and the disk it will use.
        DIR gets vmlinuz, config, System.map (if shipped), modules/ (.ko
        decompressed, modules.dep consistent) and info (key=value).
        --need  fail with exit 5 unless each item is set: CONFIG_X (y, m or a
@@ -27,9 +33,16 @@ list   versions a source offers, oldest first (long lists: tail + file path).
        FILTER is X.Y for mainline/arch/arch-lts/debian/fedora, X.Y.Z for
        fedora releases, a series (noble, jammy...) for ubuntu.
 info   print DIR/info.
+du     cached kernel dirs and packages with size and last use, least
+       recently used first, then the cache's total size and limit.
+clean  remove cached dirs and packages: all of them, only packages
+       (--packages), or those of each SPEC or DIR. Prints each removal with
+       its size and the space freed. Entries in use by a running kt-kernel
+       or kt-vm are kept, and so are the small plan/ and meta/ indexes.
 
 SPEC   host                    the running kernel (/proc/config.gz or /boot config)
-       mainline:X.Y[.Z][-rcN]  kernel.ubuntu.com/mainline (generic flavour)
+       mainline:X.Y[.Z][-rcN]  kernel.ubuntu.com/mainline (generic flavour);
+                               a bare X.Y[.Z][-rcN] means the same
        arch:X.Y[.Z[-N]]        archive.archlinux.org linux (newest match)
        arch-lts:X.Y[.Z[-N]]    same, linux-lts
        debian:VERSION|SUITE    source version (6.1.192-1) via snapshot.debian.org,
@@ -45,7 +58,11 @@ x86_64 host.
 
 env    KT_CACHE (default ${XDG_CACHE_HOME:-~/.cache}/kernel-truth; this script
        uses its kernel/ subdir), KT_OFFLINE=1 (fail instead of using the
-       network), KT_NO_DEPMOD=1 (build modules.dep without depmod).
+       network), KT_NO_DEPMOD=1 (build modules.dep without depmod),
+       KT_KERNEL_CACHE_MAX (cache limit, MiB or a number with M or G, default
+       3G): before a download and after each build, the least recently used
+       dirs and packages not in use are removed until the cache fits. get and
+       kt-vm -k DIR count as a use.
 needs  curl, tar, ar or bsdtar, xz, zstd, gzip, awk, sed, grep, od, dd;
        bsdtar for .rpm; sha256sum/sha1sum (or shasum, openssl) for checksums.
        Optional: depmod (else modules.dep is built with awk), bpftool (adds
@@ -59,13 +76,106 @@ die() { c=$1; shift; printf '%s: %s\n' "$PROG" "$*" >&2; exit "$c"; }
 warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-CACHE=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}/kernel
+ROOT=${KT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kernel-truth}
+CACHE=$ROOT/kernel
 UA='kt-kernel/1'
 REFRESH=
 TMPS=
-cleanup() { for t in $TMPS; do rm -rf "$t"; done; }
+LEASE=
+cleanup() { for t in $TMPS; do rm -rf "$t"; done; [ -n "$LEASE" ] && rm -f "$LEASE"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+
+# ---------- cache size ----------
+
+# capkb VALUE: MiB, or NM / NG, as KiB
+capkb() {
+	case $1 in *[Gg]) n=${1%?} m=1048576 ;; *[Mm]) n=${1%?} m=1024 ;; *) n=$1 m=1024 ;; esac
+	case $n in ''|*[!0-9]*) return 1 ;; esac
+	echo $((n * m))
+}
+MAXKB=$(capkb "${KT_KERNEL_CACHE_MAX:-3G}") || die $E_USAGE "KT_KERNEL_CACHE_MAX: want MiB or a number with M or G, got '$KT_KERNEL_CACHE_MAX'"
+
+hsz() { LC_ALL=C awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1f GB", k / 1048576; else printf "%d MB", (k + 1023) / 1024 }'; }
+
+# lease PATH...: mark paths as in use by this run (absolute, canonical)
+lease() {
+	mkdir -p "$CACHE/use" 2>/dev/null || return 0
+	LEASE=$CACHE/use/$$
+	for p in "$@"; do printf '%s\n' "$p"; done >>"$LEASE"
+}
+
+# leased: paths in use by running kt-kernel and kt-vm commands. Leases of
+# dead processes, or older than a day, are removed.
+leased() {
+	for f in "$ROOT"/kernel/use/* "$ROOT"/vm/use/*; do
+		[ -f "$f" ] || continue
+		p=${f##*/}; p=${p%%.*}
+		case $p in ''|*[!0-9]*) continue ;; esac
+		if kill -0 "$p" 2>/dev/null && [ -n "$(find "$f" -mmin -1440 2>/dev/null)" ]; then
+			case $f in */"$p") cat "$f" ;; esac
+		else
+			rm -f "$f"
+		fi
+	done
+}
+
+# entries: "KB PATH" for each kernel dir and package, least recently used
+# first; PATH is relative to $CACHE. A dir's last use is its info's mtime.
+entries() {
+	[ -d "$CACHE" ] || return 0
+	(
+		cd "$CACHE" || exit 0
+		set --
+		for d in dirs/*; do
+			[ -d "$d" ] || continue
+			if [ -f "$d/info" ]; then set -- "$@" "$d/info"; else set -- "$@" "$d"; fi
+		done
+		for f in dl/*/*; do [ -f "$f" ] && set -- "$@" "$f"; done
+		[ $# -gt 0 ] || exit 0
+		# shellcheck disable=SC2012 # names are made by this script
+		ls -dtr "$@" 2>/dev/null | sed 's|/info$||' | while IFS= read -r e; do
+			printf '%s %s\n' "$(du -sk "$e" | cut -f1)" "$e"
+		done
+	)
+}
+
+# pick TARGET_KB: entries not in use to remove, oldest first, until the
+# cache would be at most TARGET_KB ("KB PATH" lines)
+pick() {
+	tot=$(du -sk "$CACHE" 2>/dev/null | cut -f1)
+	[ -n "$tot" ] && [ "$tot" -gt "$1" ] || return 0
+	cp_=$(cd "$CACHE" && pwd -P)
+	lf=$CACHE/.leased.$$
+	TMPS="$TMPS $lf"
+	leased >"$lf"
+	entries | awk -v c="$cp_" -v tot="$tot" -v tgt="$1" -v lf="$lf" '
+		BEGIN { while ((getline l < lf) > 0) u[l] }
+		{ if (tot <= tgt) exit
+		  p = c "/" $2
+		  for (x in u) if (x == p || index(x, p "/") == 1) next
+		  print; tot -= $1 }'
+	rm -f "$lf"
+}
+
+# evict TARGET_KB: remove least recently used entries not in use
+evict() {
+	pick "$1" | {
+		np=0 pkb=0 ds=''
+		while read -r kb e; do
+			rm -rf "${CACHE:?}/$e" || continue
+			case $e in
+			dl/*) np=$((np + 1)); pkb=$((pkb + kb)) ;;
+			*) ds="$ds${ds:+, }${e#dirs/} ($(hsz "$kb"))" ;;
+			esac
+		done
+		m=
+		[ "$np" -gt 0 ] && m="$np package(s) ($(hsz "$pkb"))"
+		[ -n "$ds" ] && m="$m${m:+; }dir(s) $ds"
+		[ -n "$m" ] && printf '%s: cache limit %s: removed least recently used %s\n' "$PROG" "$(hsz "$MAXKB")" "$m" >&2
+	}
+	return 0
+}
 
 # ---------- network and cache ----------
 
@@ -92,6 +202,46 @@ head_size() {
 }
 
 keyof() { printf '%s' "$1" | sed 's|^[a-z]*://||; s|[^A-Za-z0-9._-]|_|g'; }
+
+# pkgver FILE: the version in a package file name (6.6.0-060600.202311151808,
+# 7.2.9.arch1-1, 6.12.9-200.fc41)
+pkgver() {
+	case $1 in
+	*.deb) printf '%s\n' "$1" | awk -F_ 'NF >= 3 {print $2}' ;;
+	*.pkg.tar.*) n=${1%.pkg.tar.*}; printf '%s\n' "${n%-*}" | awk -F- 'NF > 2 {print $(NF-1) "-" $NF}' ;;
+	*.rpm) n=${1%.rpm}; printf '%s\n' "${n%.*}" | awk -F- 'NF > 2 {print $(NF-1) "-" $NF}' ;;
+	esac
+}
+
+# plan_id PLAN: identity of the packages a plan fetches
+plan_id() { awk '$1=="pkg"{print $2, $3}' "$1" | cksum | awk '{print $1}'; }
+
+# path_list SPEC: canonical paths of a PATH[,PATH...] SPEC, sorted
+path_list() {
+	for p in $(printf '%s' "$1" | tr ',' ' '); do
+		printf '%s/%s\n' "$(cd "$(dirname "$p")" && pwd -P)" "${p##*/}"
+	done | sort -u
+}
+
+# spec_key SPEC: the cache dir name. Spellings that resolve to the same
+# packages (arch:7.2 and arch:7.2.9 while 7.2.9 is the newest 7.2) share
+# it: the name comes from the resolved package version, not from SPEC.
+# Needs the cached plan for archive sources; returns 1 without it.
+spec_key() {
+	s=${1%%:*}
+	case $s in
+	host) printf 'host_%s\n' "$(keyof "$(uname -r)")" ;;
+	mainline|arch|arch-lts|debian|ubuntu|fedora)
+		pf=$CACHE/plan/$(keyof "$1")
+		[ -s "$pf" ] || return 1
+		v=$(pkgver "$(awk '$1=="pkg"{print $3; exit}' "$pf")")
+		[ -n "$v" ] || v=$(plan_id "$pf")
+		printf '%s_%s\n' "$s" "$(keyof "$v")" ;;
+	*)	pl=$(path_list "$1") || return 1
+		c=$(printf '%s\n' "$pl" | while IFS= read -r p; do ls -lL "$p"; done | cksum | awk '{print $1}')
+		printf 'path_%s_%s\n' "$(keyof "$(printf '%s\n' "$pl" | sed -n '1s|.*/||p')")" "$c" ;;
+	esac
+}
 
 # meta URL: fetch a small index once per day into the cache, print its path.
 # Returns 3 if the URL does not exist.
@@ -120,10 +270,11 @@ hashcmd() {
 # fetch_pkg SRC URL NAME SIZE ALGO SUM: download into the cache once, verify.
 fetch_pkg() {
 	d=$CACHE/dl/$1; f=$d/$3
-	if [ -f "$f" ]; then printf '%s\n' "$f"; return 0; fi
+	if [ -f "$f" ]; then touch "$f" 2>/dev/null; printf '%s\n' "$f"; return 0; fi
 	mkdir -p "$d" || die $E_ERR "cannot create $d"
 	p=$f.part.$$
 	TMPS="$TMPS $p"
+	lease "$(cd "$d" && pwd -P)/${p##*/}"
 	net "$2" "$p" || die $E_NET "download failed: $2"
 	got=$(wc -c <"$p" | tr -d ' ')
 	if [ "$4" != - ] && [ "$got" != "$4" ]; then
@@ -699,6 +850,11 @@ cmd_get() {
 		esac
 	done
 	[ -n "$spec" ] || die $E_USAGE "get needs a SPEC"
+	# A bare version (6.18, 6.12.3, 7.0-rc2) means mainline, unless it names a file.
+	if [ ! -e "$spec" ] && printf '%s\n' "$spec" | grep -Eqx '[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?'; then
+		printf '%s: %s read as mainline:%s\n' "$PROG" "$spec" "$spec" >&2
+		spec=mainline:$spec
+	fi
 	src=${spec%%:*} arg=
 	case $spec in *:*) arg=${spec#*:} ;; esac
 	case $src in
@@ -719,7 +875,7 @@ cmd_get() {
 		[ "$(uname -m)" = x86_64 ] || die $E_ERR "host: only x86_64 hosts are supported (uname -m is $(uname -m))"
 		planid="host-$(uname -r | cksum | awk '{print $1}')-$(uname -v | cksum | awk '{print $1}')" ;;
 	path)
-		planid="path-$(for p in $(printf '%s' "$spec" | tr ',' ' '); do ls -lL "$p"; done | cksum | awk '{print $1}')" ;;
+		planid="path-$(path_list "$spec" | while IFS= read -r p; do ls -lL "$p"; done | cksum | awk '{print $1}')" ;;
 	*)
 		plan=$CACHE/plan/$(keyof "$spec")
 		if [ ! -s "$plan" ] || [ -n "$REFRESH" ]; then
@@ -740,19 +896,57 @@ cmd_get() {
 			awk '$1=="pkg"{print $2, $4; if ($4 ~ /^[0-9]+$/) t += $4} END{printf "total %d bytes (%.0f MB)\n", t, t / 1048576}' "$plan"
 			return 0
 		fi
-		planid=$(cksum <"$plan" | awk '{print $1}') ;;
+		planid=$(plan_id "$plan") ;;
 	esac
 	[ -n "$PLANONLY" ] && { echo "total 0 bytes (local, nothing to download)"; return 0; }
-	[ -n "$OUTDIR" ] || OUTDIR=$CACHE/dirs/$(keyof "$spec")
+	[ -n "$OUTDIR" ] || OUTDIR=$CACHE/dirs/$(spec_key "$spec")
 	case $OUTDIR in /*) ;; *) OUTDIR=$(pwd)/$OUTDIR ;; esac
+	mkdir -p "$(dirname "$OUTDIR")" || die $E_ERR "cannot create $(dirname "$OUTDIR")"
+	OUTDIR=$(cd "$(dirname "$OUTDIR")" && pwd -P)/${OUTDIR##*/}
+	tmp=$OUTDIR.kt-tmp.$$
+	cp_=$(cd "$CACHE" && pwd -P)
+	lease "$OUTDIR" "$tmp"
 
+	fullid=$planid
 	[ -n "$NOMODS" ] && planid=$planid-nomodules
-	if [ -f "$OUTDIR/info" ] && grep -qx "plan=$planid" "$OUTDIR/info" && [ -f "$OUTDIR/vmlinuz" ]; then
+	# a dir with modules also serves --no-modules
+	if [ -f "$OUTDIR/info" ] && [ -f "$OUTDIR/vmlinuz" ] &&
+		{ grep -qx "plan=$planid" "$OUTDIR/info" || grep -qx "plan=$fullid" "$OUTDIR/info"; }; then
+		touch "$OUTDIR/info" 2>/dev/null
 		apply_needs "$OUTDIR" "$need" || { printf '%s\n' "$OUTDIR"; exit $E_NEED; }
 		printf '%s\n' "$OUTDIR"; return 0
 	fi
 	if [ -e "$OUTDIR" ] && [ ! -f "$OUTDIR/info" ] && [ -n "$(ls -A "$OUTDIR" 2>/dev/null)" ]; then
 		die $E_ERR "$OUTDIR exists and is not a kt-kernel dir; pick another -o"
+	fi
+	incache=
+	case $OUTDIR in "$cp_"/dirs/*) incache=1 ;; esac
+
+	if [ -n "$plan" ]; then
+		# say what a cold download costs, and make room for it
+		miss=0 mkb=0 akb=0 unk=
+		while read -r t url name size algo sum; do
+			[ "$t" = pkg ] || continue
+			lease "$cp_/dl/$src/$name"
+			case $size in ''|*[!0-9]*) size=0; [ -f "$CACHE/dl/$src/$name" ] || unk='at least ' ;; esac
+			akb=$((akb + size / 1024))
+			[ -f "$CACHE/dl/$src/$name" ] && continue
+			miss=$((miss + 1)); mkb=$((mkb + size / 1024))
+		done <"$plan"
+		if [ "$miss" -gt 0 ]; then
+			# kernel dir size / package size, measured: mainline 3.4, arch 4.5,
+			# ubuntu 3.8-5.0, debian 5.0-6.0, fedora 4.8
+			case $src in mainline) f=35 ;; debian) f=55 ;; fedora) f=50 ;; *) f=45 ;; esac
+			dkb=$((akb * f / 10))
+			[ -n "$NOMODS" ] && dkb=30720
+			ps=s; [ "$miss" = 1 ] && ps=
+			printf '%s: downloading %s%s (%s package%s); disk use about %s (kernel dir ~%s, packages kept in %s)\n' \
+				"$PROG" "$unk" "$(hsz "$mkb")" "$miss" "$ps" "$(hsz $((mkb + dkb)))" "$(hsz "$dkb")" "$CACHE/dl" >&2
+			[ -n "$incache" ] || dkb=0
+			t=$((MAXKB - mkb - dkb))
+			[ "$t" -lt 0 ] && t=0
+			evict "$t"
+		fi
 	fi
 
 	pkgs='' files=''
@@ -766,8 +960,6 @@ cmd_get() {
 		done <"$plan" ;;
 	esac
 
-	mkdir -p "$(dirname "$OUTDIR")" || die $E_ERR "cannot create $(dirname "$OUTDIR")"
-	tmp=$OUTDIR.kt-tmp.$$
 	TMPS="$TMPS $tmp"
 	rm -rf "$tmp"; mkdir -p "$tmp/out" "$tmp/stage"
 	STAGE=$tmp
@@ -831,6 +1023,11 @@ cmd_get() {
 		mv "$tmp/out" "$OUTDIR" || die $E_ERR "cannot move result to $OUTDIR"
 	fi
 	rm -rf "$tmp"
+	# the packages are no longer in use; the new dir is
+	printf '%s\n' "$OUTDIR" >"$LEASE"
+	evict "$MAXKB"
+	tot=$(du -sk "$CACHE" | cut -f1)
+	[ "$tot" -gt "$MAXKB" ] && warn "cache is $(hsz "$tot"), over KT_KERNEL_CACHE_MAX $(hsz "$MAXKB"); the rest is in use"
 	apply_needs "$OUTDIR" "$need" || { printf '%s\n' "$OUTDIR"; exit $E_NEED; }
 	printf '%s\n' "$OUTDIR"
 }
@@ -894,12 +1091,96 @@ cmd_info() {
 	cat "$1/info"
 }
 
+# targets ARG: cache entries (relative to $CACHE) for a SPEC or a kernel dir
+targets() {
+	if [ -d "$1" ]; then
+		d=$(cd "$1" && pwd -P)
+		case $d in "$cp_"/dirs/*) ;; *) die $E_USAGE "$1 is not in $CACHE/dirs (remove it yourself)" ;; esac
+		e=dirs/${d#"$cp_"/dirs/}
+		s=$(sed -n 's/^source=//p' "$d/info" 2>/dev/null)
+		ps=$(sed -n 's/^packages=//p' "$d/info" 2>/dev/null)
+	else
+		k=$(spec_key "$1") || die $E_NOTFOUND "$1: not in the cache"
+		e=dirs/$k
+		s=${1%%:*}
+		ps=
+		pf=$CACHE/plan/$(keyof "$1")
+		[ -f "$pf" ] && ps=$(awk '$1=="pkg"{print $3}' "$pf")
+	fi
+	[ -n "$PKONLY" ] || { [ -d "$CACHE/$e" ] && echo "$e"; }
+	for p in $ps; do
+		case $p in */*) continue ;; esac
+		[ -f "$CACHE/dl/$s/$p" ] && echo "dl/$s/$p"
+	done
+	return 0
+}
+
+cmd_clean() {
+	PKONLY='' args=0
+	mkdir -p "$CACHE" || die $E_ERR "cannot create $CACHE"
+	cp_=$(cd "$CACHE" && pwd -P)
+	lst=$CACHE/.clean.$$
+	TMPS="$TMPS $lst"
+	: >"$lst"
+	for a in "$@"; do
+		case $a in
+		--packages) PKONLY=1 ;;
+		-h|--help) usage; exit 0 ;;
+		-*) die $E_USAGE "unknown option $a" ;;
+		esac
+	done
+	for a in "$@"; do
+		case $a in -*) continue ;; esac
+		args=1
+		targets "$a" >>"$lst" || exit $?
+	done
+	if [ "$args" = 0 ]; then
+		entries | awk -v p="$PKONLY" 'p == "" || $2 ~ /^dl\// {print $2}' >"$lst"
+	fi
+	leased >"$lst.use"
+	TMPS="$TMPS $lst.use"
+	fr=0
+	awk '!s[$0]++' "$lst" >"$lst.u"
+	TMPS="$TMPS $lst.u"
+	while IFS= read -r e; do
+		[ -e "$CACHE/$e" ] || continue
+		if awk -v p="$cp_/$e" '$0 == p || index($0, p "/") == 1 {f = 1} END {exit !f}' "$lst.use"; then
+			echo "kept $e (in use)"; continue
+		fi
+		kb=$(du -sk "$CACHE/$e" | cut -f1)
+		rm -rf "${CACHE:?}/$e" && { echo "removed $e ($(hsz "$kb"))"; fr=$((fr + kb)); }
+	done <"$lst.u"
+	tot=$(du -sk "$CACHE" | cut -f1)
+	echo "freed $(hsz "$fr"); cache now $(hsz "$tot") (limit $(hsz "$MAXKB")): $CACHE"
+}
+
+cmd_du() {
+	[ $# -eq 0 ] || die $E_USAGE "du takes no arguments"
+	[ -d "$CACHE" ] || { echo "total 0 MB (limit $(hsz "$MAXKB")): $CACHE"; return 0; }
+	cp_=$(cd "$CACHE" && pwd -P)
+	lu=$CACHE/.du.$$
+	TMPS="$TMPS $lu"
+	leased >"$lu"
+	entries | while read -r kb e; do
+		f=$CACHE/$e; [ -f "$f/info" ] && f=$f/info
+		# shellcheck disable=SC2012
+		when=$(LC_ALL=C ls -ldL "$f" | awk '{print $6, $7, $8}')
+		u=
+		awk -v p="$cp_/$e" '$0 == p || index($0, p "/") == 1 {f = 1} END {exit !f}' "$lu" && u=' (in use)'
+		printf '%8s  %s  %s%s\n' "$(hsz "$kb")" "$when" "$e" "$u"
+	done
+	tot=$(du -sk "$CACHE" | cut -f1)
+	echo "total $(hsz "$tot") (limit $(hsz "$MAXKB"), oldest first): $CACHE"
+}
+
 [ $# -ge 1 ] || { usage >&2; exit $E_USAGE; }
 cmd=$1; shift
 case $cmd in
 get) cmd_get "$@" ;;
 list) cmd_list "$@" ;;
 info) cmd_info "$@" ;;
+clean) cmd_clean "$@" ;;
+du) cmd_du "$@" ;;
 -h|--help|help) usage ;;
 *) usage >&2; exit $E_USAGE ;;
 esac
