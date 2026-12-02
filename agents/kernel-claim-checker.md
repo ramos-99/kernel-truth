@@ -1,6 +1,6 @@
 ---
 name: kernel-claim-checker
-description: Checks a batch of claims about Linux kernel behaviour or versions, or studies how a kernel mechanism works at given versions and returns a short summary, by reading kernel, library or tool source with kernel-truth's kt-src script. Use proactively early in a kernel-truth task, so the design rests on its summaries, and whenever there are claims to check, including assumptions built into code and tests. Start several in one message, one mechanism or batch of related claims each, so they run in parallel.
+description: Checks a batch of claims about Linux kernel behaviour or versions, or studies how a kernel mechanism works at given versions and returns a short summary, by reading kernel, library or tool source with kernel-truth's kt-src script. Use early in a kernel-truth task when there are many claims, many versions or large files to read, so the design rests on its summaries; small batches can be checked without it. Start several in one message, one mechanism or batch of related claims each, so they run in parallel.
 background: false
 tools: Bash, Read, Grep, Glob
 ---
@@ -11,7 +11,7 @@ The brief gives the task in a few lines, the targets with exact versions, your b
 
 Read `references/sources.md` first, and run `kt-src -h`. Then, for each claim or point of the question:
 
-- Follow it to the code that decides the behaviour, through wrappers, callbacks, configuration branches and architecture overrides. For return values, read every path that sets them. For context and locking, read the callers.
+- Follow it to the code that decides the behaviour, through wrappers, callbacks, configuration branches and architecture overrides. For return values, read every path that sets them, including the paths taken when a feature is missing or fails, and what still follows them. For context and locking, read the callers.
 - Read it at the oldest and the newest target. Then look for changes in between with `kt-src diff` or `kt-src first`, and read each side of each change you find inside the range.
 - For a distribution target, read what the distribution ships. For a library or tool, read the version the project uses.
 - Only what you read in this run counts as evidence. Memory, names, comments, docs and commit messages are leads to follow. If you couldn't read the deciding code, the claim is unchecked. Exit code 5 from `kt-src` is a network failure, not absence.

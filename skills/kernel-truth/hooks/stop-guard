@@ -1,19 +1,45 @@
 #!/bin/sh
-# stop-guard: Stop hook. Reads the hook's JSON on stdin. When a subagent
-# started in the background is still running and this stop is not already
-# a stop hook's continuation (stop_hook_active), prints a block decision
-# telling Claude to wait for the agent's report. Otherwise prints nothing.
-# Exit 0 always.
+# stop-guard: Stop hook. Reads the hook's JSON on stdin. Does nothing when
+# this stop is already a stop hook's continuation (stop_hook_active), so it
+# blocks at most once in a row. Otherwise:
+# 1. When a subagent started in the background is still running, prints a
+#    block decision telling Claude to wait for the agent's report.
+# 2. When this turn changed a project file outside .kernel-truth/ (see
+#    below), and the notes directory .kernel-truth/ (in $CLAUDE_PROJECT_DIR,
+#    else the cwd) lacks claims.md,
+#    or has neither a saved kt-vm run in runs/ (a status line KT-EXIT n,
+#    KT-TIMEOUT, KT-PANIC or KT-HANG) nor a "No VM run:" line in
+#    claims.md, or the transcript shows no kernel-reviewer started and
+#    claims.md has no "No review:" line, prints a block decision naming
+#    what is missing. A turn that changed no project file is never blocked.
+# The project is $CLAUDE_PROJECT_DIR, and the hook's cwd if different. The
+# turn starts at the timestamp of the last user prompt in the transcript. A
+# project file changed in the turn when, whatever tool changed it:
+#  - the transcript shows an Edit, Write, MultiEdit or NotebookEdit call on
+#    it since that prompt; or
+#  - some Bash or edit call came after the prompt, and a file newer than the
+#    prompt is, in a git work tree, modified or untracked and not ignored
+#    (git ls-files -m -o --exclude-standard), or, outside git, anywhere in
+#    the tree except VCS, dependency, cache and common build directories
+#    (that search is cut off after 5 seconds when timeout(1) exists).
+# Changes made before the prompt, ignored files and deletions don't count.
+# Prints nothing otherwise. Exit 0 always. -h prints this text.
 
+case ${1:-} in -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;; esac
 in=$(cat) || exit 0
 # Cheap exits. An unescaped quote can't occur inside a JSON string, so these
 # patterns only match real keys and values.
-case $in in *'"subagent"'*) ;; *) exit 0 ;; esac
 printf '%s' "$in" | grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*true' && exit 0
 
-# Is there an entry {"type":"subagent","status":"running",...} in the
+block() {
+	printf '{"decision":"block","reason":"%s"}\n' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
+	exit 0
+}
+
+# 1. Is there an entry {"type":"subagent","status":"running",...} in the
 # top-level background_tasks array? Prints the count of such entries.
-running=$(printf '%s' "$in" | LC_ALL=C awk '
+running=0
+case $in in *'"subagent"'*) running=$(printf '%s' "$in" | LC_ALL=C awk '
 { s = NR == 1 ? $0 : s "\n" $0 }
 function ws(i, c) {
 	for (; i <= n; i++) { c = substr(s, i, 1); if (c != " " && c != "\t" && c != "\n" && c != "\r") break }
@@ -71,9 +97,87 @@ END {
 		if (substr(s, i, 1) == ",") i = ws(i + 1)
 	}
 	print cnt + 0
-}')
-case $running in '' | 0 | *[!0-9]*) exit 0 ;; esac
-what="$running subagents you started in the background are"
-[ "$running" = 1 ] && what='A subagent you started in the background is'
-printf '{"decision":"block","reason":"%s still running. Wait for the report: it arrives on its own when the agent finishes. Do not poll with sleep or read the output file, and do not give your final answer before the report is in."}\n' "$what"
-exit 0
+}') ;;
+esac
+case $running in '' | 0 | *[!0-9]*) ;; *)
+	what="$running subagents you started in the background are"
+	[ "$running" = 1 ] && what='A subagent you started in the background is'
+	block "$what still running. Wait for the report: it arrives on its own when the agent finishes. Do not poll with sleep or read the output file, and do not give your final answer before the report is in."
+esac
+
+# 2. The process check. String values with a backslash or quote in them
+# don't match, which leaves the hook silent.
+str() {
+	printf '%s' "$in" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"\\\\]*\)\".*/\1/p" | head -n 1
+}
+tp=$(str transcript_path)
+[ -n "$tp" ] && [ -r "$tp" ] || exit 0
+cwd=$(str cwd)
+proj=${CLAUDE_PROJECT_DIR:-}
+set -- $(LC_ALL=C awk -v p1="${proj%/}" -v p2="${cwd%/}" '
+/"type"[ \t]*:[ \t]*"user"/ && !/"tool_use_id"/ && !/"isMeta"[ \t]*:[ \t]*true/ {
+	ed = 0; tool = 0; ts = "-"
+	if (match($0, /"timestamp"[ \t]*:[ \t]*"[0-9][0-9-]*T[0-9:.]*Z?"/)) {
+		ts = substr($0, RSTART, RLENGTH); sub(/^"timestamp"[ \t]*:[ \t]*"/, "", ts); sub(/"$/, "", ts)
+	}
+	next
+}
+/"name"[ \t]*:[ \t]*"(Bash|Edit|Write|MultiEdit|NotebookEdit)"/ { tool = 1 }
+/"name"[ \t]*:[ \t]*"(Edit|Write|MultiEdit|NotebookEdit)"/ {
+	l = $0
+	while (match(l, /"(file_path|notebook_path)"[ \t]*:[ \t]*"[^"]*"/)) {
+		v = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+		sub(/^"[a-z_]*"[ \t]*:[ \t]*"/, "", v); sub(/"$/, "", v)
+		if (v ~ /\/\.kernel-truth\//) continue
+		if ((p1 != "" && index(v, p1 "/") == 1) || (p2 != "" && index(v, p2 "/") == 1)) ed = 1
+	}
+}
+/"subagent_type"[ \t]*:[ \t]*"([^"]*:)?kernel-reviewer"/ { rev = 1 }
+END { print ed + 0, rev + 0, tool + 0, (ts == "" ? "-" : ts) }' "$tp")
+ed=${1:-0} rev=${2:-0} tool=${3:-0} ts=${4:--}
+
+# changed DIR REF: succeeds if a file under DIR, outside .kernel-truth/, is
+# newer than REF and, in a git work tree, modified or untracked-not-ignored.
+changed() {
+	[ -d "$1" ] || return 1
+	if git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+		git -C "$1" ls-files -z -m -o --exclude-standard 2>/dev/null |
+			(cd "$1" && xargs -0 sh -c '[ $# -gt 0 ] || exit 0; find "$@" -prune -type f -newer "$0" -print 2>/dev/null' "$2") |
+			awk '!/^\.kernel-truth\// { f = 1 } END { exit !f }'
+	else
+		to=''
+		command -v timeout >/dev/null 2>&1 && to='timeout 5'
+		$to find "$1" \( -name .git -o -name .hg -o -name .svn -o -name .kernel-truth -o -name node_modules \
+			-o -name __pycache__ -o -name .venv -o -name venv -o -name .cache -o -name .tox -o -name build \
+			-o -name out -o -name dist -o -name target \) -prune -o -type f -newer "$2" -print 2>/dev/null |
+			awk 'NR == 1 { f = 1 } END { exit !f }'
+	fi
+}
+if [ "$ed" != 1 ] && [ "$tool" = 1 ] && [ "$ts" != - ]; then
+	ref=$(mktemp 2>/dev/null) && {
+		if touch -d "$ts" "$ref" 2>/dev/null; then
+			changed "$proj" "$ref" && ed=1
+			[ "$ed" != 1 ] && [ -n "$cwd" ] && [ "${cwd%/}" != "${proj%/}" ] && changed "$cwd" "$ref" && ed=1
+		fi
+		rm -f "$ref"
+	}
+fi
+[ "$ed" = 1 ] || exit 0
+
+d=${proj:-$cwd}
+[ ! -d "$d/.kernel-truth" ] && [ -n "$cwd" ] && [ -d "$cwd/.kernel-truth" ] && d=$cwd
+d=${d%/}
+n=$d/.kernel-truth
+miss=''
+if [ ! -s "$n/claims.md" ]; then
+	miss="$miss no targets and claims list in $n/claims.md;"
+fi
+if ! grep -q '^No VM run:' "$n/claims.md" 2>/dev/null &&
+	! grep -Eqs '^KT-(EXIT [0-9]|TIMEOUT|PANIC|HANG)' "$n"/runs/* 2>/dev/null; then
+	miss="$miss no saved kt-vm run in $n/runs/;"
+fi
+if [ "$rev" != 1 ] && ! grep -q '^No review:' "$n/claims.md" 2>/dev/null; then
+	miss="$miss no kernel-reviewer started;"
+fi
+[ -n "$miss" ] || exit 0
+block "This turn changed files, but kernel-truth's steps are not done:${miss%;}. Do them now as SKILL.md says (targets and claims list, a run on the oldest and newest supported target, a review), then give the final answer. If a step truly can't be done, write 'No VM run: REASON' or 'No review: REASON' in claims.md and say so in the final message."

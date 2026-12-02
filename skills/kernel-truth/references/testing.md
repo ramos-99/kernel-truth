@@ -72,7 +72,7 @@ A command that hangs shows only as `KT-TIMEOUT`. Print a line before and after e
 
 Run the reference first and save its output: the unchanged project, or the kernel's own implementation of what the work replaces. A failure there too is not new; say so and don't spend the task on it unless it is the task. Test each part with one short run on one kernel as soon as it builds, and run every kernel once the parts work.
 
-When something fails, find the cause before changing anything to make it pass. Reproduce it with the smallest check that still fails (one behaviour, one kernel) and iterate on that, not on the full suite. A load failure on one kernel may come from how it was built, so check its config and BTF (`kt-kernel get --need`) before blaming the work or the kernel. Never weaken or remove a test of behaviour the user asked for. Run the tests most likely to fail first. Run the full suite on every target after the last edit, and keep the tests and their output.
+When something fails, find the cause before changing anything to make it pass. Reproduce it with the smallest check that still fails (one behaviour, one kernel) and iterate on that, not on the full suite. A load failure on one kernel may come from how it was built, so check its config and BTF (`kt-kernel get --need`) before blaming the work or the kernel. Never weaken or remove a test of behaviour the user asked for. Run the tests most likely to fail first. Run the full suite on every target after the last edit, and keep the tests, with their output in `.kernel-truth/runs/`.
 
 After three rounds of fixes that don't converge, or when a time limit the user gave is reached, stop and report what is open, with the smallest failing check and what it shows.
 

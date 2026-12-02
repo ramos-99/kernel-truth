@@ -2,7 +2,7 @@
 
 ## Check a claim
 
-- Follow each claim to the deciding code, through wrappers, callbacks, configuration branches and architecture overrides. For return values, read every path that sets them. For context and locking, read the callers.
+- Follow each claim to the deciding code, through wrappers, callbacks, configuration branches and architecture overrides. For return values, read every path that sets them, including those taken when a feature is missing or fails, and what still follows them. For context and locking, read the callers.
 - Read it at the oldest and the newest target. Matching ends do not show that the middle matches: look for changes in between with `kt-src diff` or `kt-src first`, and note each check, limit or interface that appeared, changed or was relaxed inside the range, with the release on each side.
 - A point release can differ from the .0 release of its series in interfaces as well as fixes. "Works on X.Y" needs the X.Y.Z it was checked on.
 - For a distribution kernel, read what the distribution ships and the oldest package it shipped. Both can differ from upstream.
