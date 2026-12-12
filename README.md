@@ -11,9 +11,14 @@ The skill hands separable work to three agents: claim checkers that read source 
 As a Claude Code plugin:
 
 ```
-/plugin install kernel-truth --marketplace ramos-99/kernel-truth
+claude plugin marketplace add ramos-99/kernel-truth
+claude plugin install kernel-truth@kernel-truth
 ```
 
-Or, from a clone, for one session: `claude --plugin-dir path/to/kernel-truth`.
+On Claude Code 2.1.275 or later, `/plugin install kernel-truth --marketplace ramos-99/kernel-truth` does both in one step. To try it from a clone for one session: `claude --plugin-dir path/to/kernel-truth`.
+
+Needs curl, and for VM tests `qemu-system-x86_64`, cpio, e2fsprogs and a C compiler with a static libc (x86_64 guests only). Nothing needs root.
+
+MIT licensed.
 
 Not released yet. Evaluation: [kernel-truth-eval](https://github.com/ramos-99/kernel-truth-eval).
