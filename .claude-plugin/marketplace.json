@@ -1,0 +1,14 @@
+{
+  "name": "kernel-truth",
+  "owner": {
+    "name": "Martim Ramos"
+  },
+  "description": "The kernel-truth plugin for Claude Code.",
+  "plugins": [
+    {
+      "name": "kernel-truth",
+      "source": "./",
+      "description": "Checks claims about Linux kernel behaviour in the source of the targeted kernels, and tests code on those kernels in a VM without root."
+    }
+  ]
+}

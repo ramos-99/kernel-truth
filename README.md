@@ -6,4 +6,14 @@ Coding agents often get kernel facts wrong: which version added an interface, wh
 
 The skill hands separable work to three agents: claim checkers that read source at given versions, a tester that runs tests on given kernels and reports, and a reviewer that didn't write the code. While the skill is active, a hook runs every Agent call in the foreground, so reports aren't lost; it allows those calls without a permission prompt. A Stop hook holds back the final answer once when a turn edited project files but the notes the skill keeps in `.kernel-truth/` lack the claims list or a saved VM run, or no reviewer was started.
 
+## Install
+
+As a Claude Code plugin:
+
+```
+/plugin install kernel-truth --marketplace ramos-99/kernel-truth
+```
+
+Or, from a clone, for one session: `claude --plugin-dir path/to/kernel-truth`.
+
 Not released yet. Evaluation: [kernel-truth-eval](https://github.com/ramos-99/kernel-truth-eval).
