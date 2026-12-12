@@ -1,6 +1,6 @@
 {
   "name": "kernel-truth",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Checks claims about Linux kernel behaviour in the source of the targeted kernels, and tests code on those kernels in a VM without root.",
   "author": {
     "name": "Martim Ramos"
