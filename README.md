@@ -57,12 +57,14 @@ Every draft's results are in [skill-versions.md](https://github.com/ramos-99/ker
 
 ## Install
 
+In Claude Code:
+
 ```
-claude plugin marketplace add ramos-99/kernel-truth
-claude plugin install kernel-truth@kernel-truth
+/plugin marketplace add ramos-99/kernel-truth
+/plugin install kernel-truth@kernel-truth
 ```
 
-On Claude Code 2.1.275 or later, `/plugin install kernel-truth --marketplace ramos-99/kernel-truth` does both in one step. To try it from a clone for one session: `claude --plugin-dir path/to/kernel-truth`.
+From a terminal, the same is `claude plugin marketplace add ramos-99/kernel-truth`, then `claude plugin install kernel-truth@kernel-truth`. Since Claude Code 2.1.275, `/plugin install kernel-truth --marketplace ramos-99/kernel-truth` does both in one step (from a terminal, `claude plugin install` takes `--marketplace` since 2.1.292). To try it from a clone for one session, start Claude Code with `claude --plugin-dir path/to/kernel-truth`.
 
 It needs curl, and for VM tests `qemu-system-x86_64`, cpio, e2fsprogs and a C compiler with a static libc. It uses KVM when `/dev/kvm` is usable and slower emulation otherwise. Guests are x86_64 only. Nothing needs root.
 
@@ -85,11 +87,11 @@ Three scripts do the slow parts, and they work without Claude too:
 - `kt-kernel` fetches a kernel with its config and modules from mainline (kernel.ubuntu.com), Arch, Debian, Ubuntu or Fedora, and can check that the config options a test needs are set.
 - `kt-vm` boots a kernel in QEMU with a root filesystem made from your own binaries, runs a command as root inside it as an ordinary user, and powers off. Several `-k` run it on each kernel in turn.
 
+They live in [skills/kernel-truth/scripts](skills/kernel-truth/scripts/). Run each with `-h`. With that directory on your PATH, this boots mainline 5.10 and your running kernel and prints each one's release:
+
 ```
 kt-vm -k "$(kt-kernel get mainline:5.10 | tail -1)" -k host -- 'uname -r'
 ```
-
-They live in [skills/kernel-truth/scripts](skills/kernel-truth/scripts/). Run each with `-h`.
 
 ## Limits
 
